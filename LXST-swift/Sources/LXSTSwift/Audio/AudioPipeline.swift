@@ -1,0 +1,375 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2026 Torlando Tech LLC
+//
+//
+//  AudioPipeline.swift
+//  LXSTSwift
+//
+//  Audio pipeline matching Python LXST Pipeline.py.
+//  Orchestrates source→codec→sink chain for encoding/decoding audio.
+//
+
+import Foundation
+import os.log
+
+private let logger = Logger(subsystem: "com.lxst.swift", category: "AudioPipeline")
+
+/// Audio pipeline that connects a source, codec, and sink.
+///
+/// Matches Python `Pipeline` class. Manages the lifecycle of audio processing:
+/// source captures audio, codec encodes/decodes, sink delivers to network or speaker.
+///
+/// Internally uses Float arrays (range -1.0 to 1.0). Int16 conversion happens
+/// at codec boundaries.
+public actor AudioPipeline {
+
+    /// Pipeline configuration.
+    public struct Config: Sendable {
+        public let codecType: LXSTCodecType
+        public let sampleRate: Int
+        public let channels: Int
+        public let frameTimeMs: Int
+
+        public init(codecType: LXSTCodecType, sampleRate: Int, channels: Int, frameTimeMs: Int) {
+            self.codecType = codecType
+            self.sampleRate = sampleRate
+            self.channels = channels
+            self.frameTimeMs = frameTimeMs
+        }
+
+        /// Create config from a TelephonyProfile.
+        public init(profile: TelephonyProfile) {
+            self.codecType = profile.codecType
+            self.frameTimeMs = profile.frameTimeMs
+
+            switch profile.codecType {
+            case .opus:
+                let opusProfile = profile.opusProfile!
+                self.sampleRate = opusProfile.sampleRate
+                self.channels = opusProfile.channels
+            case .codec2:
+                self.sampleRate = 8000
+                self.channels = 1
+            default:
+                self.sampleRate = 48000
+                self.channels = 1
+            }
+        }
+
+        /// Samples per frame (per channel).
+        public var samplesPerFrame: Int {
+            sampleRate * frameTimeMs / 1000
+        }
+    }
+
+    /// Static diagnostics for on-screen debug overlay (updated from processReceived).
+    public static var lastPipelineInfo: String = ""
+
+    private let config: Config
+    private var isRunning = false
+
+    /// Diagnostics for the app, mirroring `Telephone.onDiagnostic`.
+    ///
+    /// Without this the pipeline can only report into os_log, which is
+    /// unreachable on a device in the field — exactly where audio problems
+    /// actually show up.
+    public var onDiagnostic: (@Sendable (String) -> Void)?
+
+    public func setDiagnostic(_ callback: @escaping @Sendable (String) -> Void) {
+        self.onDiagnostic = callback
+    }
+
+    /// Callback that receives encoded audio frames ready for network transmission.
+    private var encodedFrameCallback: (@Sendable (LXSTCodecType, Data) async -> Void)?
+
+    /// Callback that receives decoded float samples ready for playback.
+    private var decodedSamplesCallback: (@Sendable ([Float], Int, Int) async -> Void)?
+
+    /// Jitter buffer for smoothing receive-side timing jitter.
+    private var jitterBuffer: JitterBuffer?
+
+    /// Periodic playout task that dequeues from the jitter buffer.
+    private var playoutTask: Task<Void, Never>?
+
+    /// Active codec reference for PLC generation during underruns.
+    private var activeCodec: (any AudioCodec)?
+
+    /// Consecutive playout-loop ticks where the jitter buffer was empty after priming.
+    /// PLC is only generated after several consecutive empty ticks to avoid injecting
+    /// garbage frames at normal inter-batch boundaries (Android TX_BATCH_SIZE=3 sends
+    /// every ~60ms, leaving the buffer empty between batches for up to one batch period).
+    private var emptyTickCount: Int = 0
+
+    public init(config: Config) {
+        self.config = config
+    }
+
+    /// Set callback for encoded frames (output of encode pipeline).
+    public func setEncodedFrameCallback(
+        _ callback: @escaping @Sendable (LXSTCodecType, Data) async -> Void
+    ) {
+        self.encodedFrameCallback = callback
+    }
+
+    /// Set callback for decoded samples (output of decode pipeline).
+    /// Parameters: (samples: [Float], sampleRate: Int, channels: Int)
+    public func setDecodedSamplesCallback(
+        _ callback: @escaping @Sendable ([Float], Int, Int) async -> Void
+    ) {
+        self.decodedSamplesCallback = callback
+    }
+
+    /// Start the pipeline with a codec for PLC and jitter buffering.
+    ///
+    /// - Parameter codec: The active audio codec (used for PLC on underrun)
+    public func start(codec: any AudioCodec) {
+        isRunning = true
+        shapesCaptureStart = true
+        captureBeganAt = nil
+        self.activeCodec = codec
+        let target = playoutTargetDepth
+        self.jitterBuffer = JitterBuffer(targetDepth: target, maxDepth: target * 3)
+        startPlayoutLoop()
+        AudioPipeline.lastPipelineInfo = ""
+        logger.info("[PIPELINE] Started with codec at \(self.config.sampleRate)Hz, jitter target=\(target)")
+    }
+
+    /// Start the pipeline without jitter buffering (legacy path).
+    public func start() {
+        isRunning = true
+        logger.info("[PIPELINE] Started with codec at \(self.config.sampleRate)Hz")
+    }
+
+    public func stop() {
+        isRunning = false
+        playoutTask?.cancel()
+        playoutTask = nil
+        activeCodec = nil
+        jitterBuffer = nil
+        emptyTickCount = 0
+        logger.info("[PIPELINE] Stopped")
+    }
+
+    /// Frames to accumulate before starting playout (priming window).
+    ///
+    /// With data-driven delivery (processReceived drains immediately), the player
+    /// node gets exactly one batch of frames per batch interval. Since Android sends
+    /// TX_BATCH_SIZE=3 frames every 60ms and we play 3 frames in 60ms, the
+    /// steady-state player queue hits zero exactly when each new batch arrives.
+    ///
+    /// targetDepth MUST equal TX_BATCH_SIZE (3) so priming occurs at end of the
+    /// first batch. Setting targetDepth > TX_BATCH_SIZE delays priming to batch 2+,
+    /// which causes ~60ms of initial silence perceived as "no audio."
+    ///
+    /// Remaining inter-batch clicks (from network jitter) require a ring-buffer
+    /// AudioUnit approach to fix properly (replacing AVAudioPlayerNode).
+    private var playoutTargetDepth: Int {
+        switch config.frameTimeMs {
+        case ...10: return 4   // 40ms priming
+        case ...20: return 3   // 60ms priming (= TX_BATCH_SIZE; must not exceed 3)
+        case ...60: return 3   // 180ms priming
+        default:    return 1   // long frames (320ms+): start on first frame, avoid 640ms delay
+        }
+    }
+
+    /// Process captured float samples through the encode pipeline.
+    ///
+    /// Float samples → Int16 → codec.encode() → encoded frame callback
+    public func processCapture(_ samples: [Float], codec: any AudioCodec) async {
+        // Both failure paths here used to be invisible outside os_log: a
+        // pipeline that is not running drops every frame silently, and an encode
+        // error is logged where a device in the field cannot see it. The symptom
+        // in both cases is a call that connects, shows outbound frames being
+        // captured, and carries no audio — with nothing to say why.
+        guard isRunning else {
+            if !notRunningLogged {
+                notRunningLogged = true
+                onDiagnostic?("[PIPELINE] processCapture dropped — pipeline not running")
+            }
+            return
+        }
+
+        // The start of capture: nothing for `captureSkip`, then a linear fade
+        // up over `captureEaseIn`.
+        var gain: Float = 1
+        if shapesCaptureStart {
+            let now = Date()
+            let began = captureBeganAt ?? now
+            captureBeganAt = began
+            guard let shaped = Self.captureGain(elapsed: now.timeIntervalSince(began)) else { return }
+            gain = shaped
+        }
+
+        let int16Samples = floatToInt16(gain < 1 ? samples.map { $0 * gain } : samples)
+        do {
+            let encoded = try codec.encode(int16Samples)
+            encodedCount += 1
+            if encodedCount == 1 || encodedCount % 50 == 0 {
+                onDiagnostic?("[PIPELINE] encoded #\(encodedCount): \(int16Samples.count) samples → \(encoded.count)B, callback=\(encodedFrameCallback != nil)")
+            }
+            await encodedFrameCallback?(config.codecType, encoded)
+        } catch {
+            if !encodeErrorLogged {
+                encodeErrorLogged = true
+                onDiagnostic?("[PIPELINE] encode FAILED: \(error)")
+            }
+            logger.error("[PIPELINE] Encode error: \(error)")
+        }
+    }
+
+    /// When the first captured frame of this pipeline arrived.
+    private var captureBeganAt: Date?
+
+    /// Set by `start(codec:)`, the path a call takes. The bare `start()` leaves
+    /// capture untouched, as Python's `LineSource` does unless `Telephone`
+    /// passes it the arguments.
+    private var shapesCaptureStart = false
+
+    /// Seconds of capture discarded when a call's audio opens, and the fade
+    /// that follows. LXST 0.5.3 passes `skip=0.075, ease_in=0.225` to the
+    /// microphone `LineSource` when it opens a call's pipelines
+    /// (Telephony.py:616); `LineSource.__ingest_job` drops frames until `skip`
+    /// has passed and then ramps the gain linearly over `ease_in`
+    /// (Sources.py:243-263). It is what keeps the click of the input route
+    /// opening out of the first packet the far end hears.
+    ///
+    /// One difference: Python re-opens the source with `ease_in=0.0` when a
+    /// call changes profile mid-way (Telephony.py:586). This port builds a new
+    /// pipeline for that too, so a profile switch fades in as well.
+    public static let captureSkip: TimeInterval = 0.075
+    public static let captureEaseIn: TimeInterval = 0.225
+
+    /// The gain for a frame captured `elapsed` seconds after capture began, or
+    /// nil while frames are still being discarded.
+    static func captureGain(elapsed: TimeInterval) -> Float? {
+        guard elapsed >= captureSkip else { return nil }
+        return Float(min(1, (elapsed - captureSkip) / captureEaseIn))
+    }
+
+    private var encodedCount = 0
+    private var notRunningLogged = false
+    private var encodeErrorLogged = false
+
+    /// Process received encoded data through the decode pipeline.
+    ///
+    /// Decodes and enqueues to the jitter buffer. Once primed, immediately drains
+    /// all available frames to the player node — this is data-driven scheduling,
+    /// avoiding the timer-jitter gaps of a periodic playout loop.
+    private var receivedCount = 0
+    private var primedLogged = false
+
+    public func processReceived(_ data: Data, codec: any AudioCodec) async {
+        guard isRunning else {
+            logger.error("[PIPELINE] processReceived called but isRunning=false")
+            return
+        }
+
+        do {
+            let int16Samples = try codec.decode(data)
+            let floatSamples = int16ToFloat(int16Samples)
+            receivedCount += 1
+            if receivedCount == 1 || receivedCount % 50 == 0 {
+                logger.error("[PIPELINE] Decoded frame #\(self.receivedCount, privacy: .public): \(int16Samples.count, privacy: .public) int16 → \(floatSamples.count, privacy: .public) floats")
+            }
+
+            if let jitterBuffer {
+                await jitterBuffer.enqueue(floatSamples)
+
+                if await jitterBuffer.isPrimed {
+                    if !primedLogged {
+                        primedLogged = true
+                        logger.error("[PIPELINE] Jitter buffer PRIMED, starting drain")
+                    }
+                    var drained = 0
+                    while let ready = await jitterBuffer.dequeue() {
+                        emptyTickCount = 0
+                        drained += 1
+                        await decodedSamplesCallback?(ready, config.sampleRate, config.channels)
+                    }
+                    if receivedCount <= 6 {
+                        logger.error("[PIPELINE] Drained \(drained, privacy: .public) frames to callback")
+                    }
+                }
+
+                // Update static diagnostics every 10 frames for debug overlay
+                if receivedCount <= 10 || receivedCount % 10 == 0 {
+                    let stats = await jitterBuffer.stats
+                    AudioPipeline.lastPipelineInfo = "JB: d=\(stats.depth) primed=\(stats.isPrimed) enq=\(stats.totalEnqueued) deq=\(stats.totalDequeued) under=\(stats.totalUnderruns) over=\(stats.totalOverflows) ch=\(config.channels)"
+                }
+            } else {
+                await decodedSamplesCallback?(floatSamples, config.sampleRate, config.channels)
+            }
+        } catch {
+            logger.error("[PIPELINE] Decode error: \(error)")
+        }
+    }
+
+    // MARK: - Playout Loop
+
+    /// PLC fallback loop: fires every frame interval but only generates concealment audio
+    /// when no real data has arrived. Normal frame delivery is data-driven in processReceived.
+    private func startPlayoutLoop() {
+        let intervalNs = UInt64(config.frameTimeMs) * 1_000_000
+        playoutTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                // Only generate PLC after multiple consecutive empty ticks — this
+                // avoids injecting PLC at normal inter-batch boundaries (Android sends
+                // every ~60ms so the buffer is legitimately empty between batches).
+                // Grace period: 4 ticks × frameTimeMs = 80ms for 20ms frames.
+                let depth = await self.jitterBuffer?.depth ?? 0
+                let primed = await self.jitterBuffer?.isPrimed ?? false
+                if primed && depth == 0 {
+                    let shouldPLC = await self.incrementEmptyTick()
+                    if shouldPLC {
+                        let plc = await self.generatePLC()
+                        await self.decodedSamplesCallback?(
+                            plc, self.config.sampleRate, self.config.channels)
+                    }
+                } else {
+                    await self.resetEmptyTick()
+                }
+                try? await Task.sleep(nanoseconds: intervalNs)
+            }
+        }
+    }
+
+    /// Increment empty-tick counter; returns true if PLC grace period (4 ticks) has elapsed.
+    private func incrementEmptyTick() -> Bool {
+        emptyTickCount += 1
+        return emptyTickCount >= 4
+    }
+
+    /// Reset empty-tick counter (called when real frames arrive).
+    private func resetEmptyTick() {
+        emptyTickCount = 0
+    }
+
+    /// Generate PLC samples from the active codec, or silence as fallback.
+    private func generatePLC() -> [Float] {
+        let frameSize = config.samplesPerFrame
+        if let codec = activeCodec,
+           let plc = codec.decodePLC(frameSize: frameSize) {
+            return int16ToFloat(plc)
+        }
+        return [Float](repeating: 0, count: frameSize * config.channels)
+    }
+}
+
+// MARK: - Sample Conversion
+
+/// Convert Float samples (-1.0...1.0) to Int16.
+func floatToInt16(_ samples: [Float]) -> [Int16] {
+    samples.map { sample in
+        let clamped = max(-1.0, min(1.0, sample))
+        return Int16(clamped * Float(Int16.max))
+    }
+}
+
+/// Convert Int16 samples to Float (-1.0...1.0).
+func int16ToFloat(_ samples: [Int16]) -> [Float] {
+    samples.map { Float($0) / Float(Int16.max) }
+}
