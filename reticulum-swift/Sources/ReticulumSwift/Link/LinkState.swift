@@ -101,7 +101,7 @@ public enum LinkState: Sendable, Equatable, CustomStringConvertible {
     /// with the remote destination.
     /// Transition: `.handshake` -> `.active` when valid PROOF received.
     /// Transition: `.handshake` -> `.closed(.timeout)` if no response.
-    /// Transition: `.handshake` -> `.closed(.proofInvalid)` if verification fails.
+    /// A proof that fails verification is ignored and the link goes on waiting.
     case handshake
 
     /// Link established, encrypted communication active.

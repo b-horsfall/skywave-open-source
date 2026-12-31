@@ -4,7 +4,7 @@
 
 #include "DriverSerialClient.h"
 
-#if __has_include(<IOKit/IOKitLib.h>)
+#if DRIVER_SERIAL_AVAILABLE
 
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -124,4 +124,4 @@ void DriverSerialClose(DriverSerialPort *port) {
     free(port);
 }
 
-#endif /* __has_include(<IOKit/IOKitLib.h>) */
+#endif /* DRIVER_SERIAL_AVAILABLE */

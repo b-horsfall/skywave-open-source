@@ -178,6 +178,23 @@ public actor Resource {
     /// Window manager for flow control
     private let windowManager: ResourceWindow = ResourceWindow()
 
+    /// Parts asked for and not yet here, with their place in the order they
+    /// were asked for.
+    private var inFlight: [Int: Int] = [:]
+
+    /// When the latest part came in.
+    private var lastPartArrivedAt: Date?
+
+    /// Place in that order of the next part to ask for.
+    private var nextRequestOrder = 0
+
+    /// Where the order stood when the pending hashmap update was asked for.
+    private var hashmapRequestOrder = 0
+
+    /// Parts still to arrive before the current round counts as complete, on a
+    /// fast link where rounds overlap.
+    private var partsLeftInRound = 0
+
     /// Transfer start time (for rate calculation)
     private var transferStartTime: Date?
 
@@ -226,9 +243,18 @@ public actor Resource {
     /// advertisement alive far longer than upstream would.
     private var advertisementRetriesLeft: Int = ResourceConstants.MAX_ADV_RETRIES
 
+    /// Every advertisement went out and the receiver neither asked for a part
+    /// nor refused. It can't take the transfer now, or it isn't hearing us.
+    public private(set) var offerWentUnanswered = false
+
     /// And a smaller one again for the proof; Python sets it to 3 outright
     /// (Resource.py:1083).
     private var proofRetriesLeft: Int = ResourceConstants.PROOF_RETRY_LIMIT
+
+    /// Early requests for a proof that is late on a fast link, on top of the
+    /// retries above, and when the last one went out.
+    private var fastProofRequestsLeft: Int = ResourceConstants.PROOF_RETRY_LIMIT
+    private var lastProofRequestAt: Date?
 
     /// When this transfer last did anything at all.
     ///
@@ -259,6 +285,10 @@ public actor Resource {
 
     /// Parts received status (true if received)
     private var partsReceived: [Bool] = []
+
+    /// How many of `partsReceived` are true. Kept as parts arrive, because it
+    /// is read for every one of them and a segment can have thousands.
+    private var partsReceivedCount = 0
 
     /// Current hashmap segment (1-based, incremented as HMU requests arrive)
     public private(set) var currentHashmapSegment: Int = 1
@@ -313,14 +343,16 @@ public actor Resource {
         autoCompress: Bool = true,
         segmentIndex: Int = 1,
         originalHash: Data? = nil,
-        metadataPrefix: Data = Data()
+        metadataPrefix: Data = Data(),
+        appFlag: Bool = false
     ) {
         let range = Resource.dataRange(ofSegment: segmentIndex, dataCount: data.count,
                                        prefixSize: metadataPrefix.count)
         self.init(
             segmentData: data[data.startIndex + range.lowerBound ..< data.startIndex + range.upperBound],
             dataCount: data.count, link: link, requestId: requestId, isResponse: isResponse,
-            segmentIndex: segmentIndex, originalHash: originalHash, metadataPrefix: metadataPrefix)
+            segmentIndex: segmentIndex, originalHash: originalHash, metadataPrefix: metadataPrefix,
+            appFlag: appFlag)
     }
 
     /// The part of a transfer's data that segment `index` carries, as a range
@@ -350,8 +382,10 @@ public actor Resource {
         isResponse: Bool = false,
         segmentIndex: Int = 1,
         originalHash: Data? = nil,
-        metadataPrefix: Data = Data()
+        metadataPrefix: Data = Data(),
+        appFlag: Bool = false
     ) {
+        self.appFlag = appFlag
         let maxSegment = ResourceConstants.MAX_EFFICIENT_SIZE
 
         // `d`, and what the segment count is taken from: the data and its
@@ -453,6 +487,7 @@ public actor Resource {
         self.isResponse = advertisement.flags.isResponseFlag
         self.compressed = advertisement.flags.isCompressed
         self.hasMetadata = advertisement.flags.contains(.hasMetadata)
+        self.appFlag = advertisement.flags.contains(.appFlag)
         self.link = link
         self.state = .advertised
         self.isInbound = true
@@ -551,7 +586,7 @@ public actor Resource {
     /// Resource, so `assembledData` has to be the entire payload rather than
     /// the last segment of it.
     ///
-    /// Must only be called *after* `sendProof()`: the proof is computed over
+    /// Must only be called *after* `makeProof()`: the proof is computed over
     /// this segment's own data, and overwriting it first would produce a proof
     /// the sender rejects.
     public func setReassembledData(_ data: Data) {
@@ -565,6 +600,11 @@ public actor Resource {
     /// only the first segment holds the bytes.
     public private(set) var hasMetadata = false
 
+    /// RNS 1.6 `app_flag` (advertisement bit 6), carried on every segment. LXMF 1.3
+    /// sets it on a message uploaded to a propagation node; a `from_static_only`
+    /// node refuses uploads without it from peers that are not its static peers.
+    public private(set) var appFlag = false
+
     /// The packed (msgpack) metadata, once `takeMetadata()` has run. A file
     /// response from `Link.request` carries one — NomadNet's `/media` and
     /// `/file` handlers return `[file, {"name": …}]` (Node.py:216).
@@ -576,7 +616,7 @@ public actor Resource {
     /// Python: `metadata_size = data[0] << 16 | data[1] << 8 | data[2]`, then
     /// that many bytes of msgpack, then the payload (Resource.py:709-717).
     ///
-    /// Must only be called *after* `sendProof()`, for the reason
+    /// Must only be called *after* `makeProof()`, for the reason
     /// `setReassembledData` gives: the hash and the proof are both computed
     /// over the segment with its metadata still attached (Resource.py:707, and
     /// `prove()` over `self.data`).
@@ -1053,8 +1093,8 @@ public actor Resource {
             throw ResourceError.partMissing(index: index)
         }
 
-        let startOffset = index * partSize
-        let endOffset = min(startOffset + partSize, data.count)
+        let startOffset = data.startIndex + index * partSize
+        let endOffset = min(startOffset + partSize, data.endIndex)
         return data[startOffset..<endOffset]
     }
 
@@ -1106,6 +1146,7 @@ public actor Resource {
         if hasMetadata {
             flags.insert(.hasMetadata)
         }
+        if appFlag { flags.insert(.appFlag) }  // Resource.py:1343 `a << 6`
 
         // `dataSize` is the whole transfer's size (`d`), not this segment's:
         // Python advertises `resource.total_size` on every segment
@@ -1206,7 +1247,9 @@ public actor Resource {
     /// - Part hashes: sequence of 4-byte truncated hashes from hashmap
     ///
     /// - Throws: ResourceError if state is invalid or send fails
-    public func requestNextParts() async throws {
+    /// - Parameter again: Ask afresh for everything missing, including parts
+    ///   already asked for, because those requests went unanswered.
+    public func requestNextParts(again: Bool = false) async throws {
         guard state == .transferring else {
             throw ResourceError.invalidState(
                 expected: "transferring",
@@ -1214,8 +1257,15 @@ public actor Resource {
             )
         }
 
-        // Don't send requests while waiting for a hashmap update
-        guard !waitingForHMU else { return }
+        // A fast link is kept full: more is asked for while parts are still
+        // arriving. Otherwise one round at a time, as Python does, because on a
+        // half-duplex radio a request sent during a reply destroys part of it.
+        let overlapping = windowManager.isFast
+        if again || !overlapping { inFlight.removeAll() }
+
+        // Don't send requests while waiting for a hashmap update, except on a
+        // fast link for parts whose hashes are already known.
+        guard !waitingForHMU || overlapping else { return }
 
         guard let send = sendCallback else {
             throw ResourceError.transferFailed(reason: "No send callback set")
@@ -1225,26 +1275,34 @@ public actor Resource {
             throw ResourceError.transferFailed(reason: "No resource hash available for request")
         }
 
-        // Get indices of parts to request
-        let indices = getNextPartIndices()
-
-        guard !indices.isEmpty else {
-            // No parts to request (all received or window full)
-            return
-        }
+        lastRequestTime = Date()
 
         // Determine hashmap coverage: how many parts have hashmap entries
         let hashmapCoverage = (hashmap?.count ?? 0) / ResourceConstants.MAPHASH_LEN
+        let height = windowManager.height
 
-        // Separate indices into those we have hashes for and those beyond hashmap
-        var requestableIndices: [Int] = []
-        var hashmapExhausted = false
-        for index in indices {
-            if index < hashmapCoverage {
-                requestableIndices.append(index)
-            } else {
-                hashmapExhausted = true
-            }
+        // How far ahead of the first gap to look. A Python sender only keeps
+        // the last WINDOW_MAX_FAST parts before the hashmap boundary it was
+        // last asked about (Resource.py:1057), so looking further would leave a
+        // lost part that nobody can ask for again.
+        let end = min(numParts, height + (overlapping ? ResourceConstants.WINDOW_MAX_FAST : windowManager.currentWindow))
+        let room = windowManager.currentWindow - inFlight.count
+
+        var requestedIndices: [Int] = []
+        var index = height
+        while index < min(end, hashmapCoverage), requestedIndices.count < room {
+            if !partsReceived[index], inFlight[index] == nil { requestedIndices.append(index) }
+            index += 1
+        }
+
+        // On a slow link the next hashes are asked for once the window runs
+        // past the known ones; on a fast link, as soon as the sender can answer.
+        let needsHashes = hashmapCoverage < end && !waitingForHMU
+            && (overlapping || index >= hashmapCoverage && requestedIndices.count < room)
+
+        guard !requestedIndices.isEmpty || needsHashes else {
+            // No parts to request (all received or window full)
+            return
         }
 
         // Build request data:
@@ -1254,56 +1312,86 @@ public actor Resource {
         //   If normal: flag(0x00) + resource_hash(32) + part_hashes
         var requestData = Data()
 
-        // Track how many parts we're actually requesting (for window outstanding count).
-        // Only count indices we actually send hashes for — NOT indices beyond hashmap.
-        let actualRequestCount: Int
-
-        if hashmapExhausted {
-            // Hashmap exhausted: need HMU from sender
-            // last_map_hash = hash of the last part we know about in the hashmap
-            let lastKnownIndex = hashmapCoverage - 1
-            let lastMapHash: Data
-            if lastKnownIndex >= 0 {
-                lastMapHash = (try? getPartHash(at: lastKnownIndex)) ?? Data(repeating: 0, count: ResourceConstants.MAPHASH_LEN)
-            } else {
-                lastMapHash = Data(repeating: 0, count: ResourceConstants.MAPHASH_LEN)
-            }
+        if needsHashes, hashmapCoverage == 0 {
+            // RNS 1.6 (Resource.py HASHMAP_IS_EMPTY): the advertisement was too big
+            // for the link MDU, so the sender left the hashmap out. There is no
+            // last_map_hash to report; ask for the first segment with 0xFE and no
+            // part hashes. Sending 0xFF with a zero hash here makes a 1.6 sender
+            // cancel with "sequencing error".
+            requestData.append(0xFE) // HASHMAP_IS_EMPTY
+        } else if needsHashes {
+            // Hashmap exhausted: need HMU from sender, which finds its place by
+            // the hash of the last part we know about.
             requestData.append(0xFF) // HASHMAP_IS_EXHAUSTED
-            requestData.append(lastMapHash) // 4-byte last map hash
-            requestData.append(resHash) // 32-byte resource hash
-            for index in requestableIndices {
-                let partHash = try getPartHash(at: index)
-                requestData.append(partHash)
-            }
-            actualRequestCount = requestableIndices.count
-            waitingForHMU = true
+            requestData.append(try getPartHash(at: hashmapCoverage - 1)) // 4-byte last map hash
         } else {
-            // Normal request: all indices have hashmap entries
             requestData.append(0x00) // HASHMAP_IS_NOT_EXHAUSTED
-            requestData.append(resHash)
-            for index in requestableIndices {
-                let partHash = try getPartHash(at: index)
-                requestData.append(partHash)
-            }
-            actualRequestCount = requestableIndices.count
+        }
+        requestData.append(resHash) // 32-byte resource hash
+        for index in requestedIndices {
+            requestData.append(try getPartHash(at: index))
+            inFlight[index] = nextRequestOrder
+            nextRequestOrder += 1
+        }
+        if needsHashes {
+            waitingForHMU = true
+            hashmapRequestOrder = nextRequestOrder
         }
 
         // Only the parts actually sent (not beyond-hashmap indices), and as a
-        // replacement rather than an addition — this round asks again for
+        // replacement rather than an addition — a round asks again for
         // everything the last one did not deliver. See `beginRequestRound`:
         // adding here is what stalls a transfer after four lost parts.
-        windowManager.beginRequestRound(count: actualRequestCount)
+        windowManager.beginRequestRound(count: inFlight.count)
 
         // Frame with context byte
         var packet = Data()
         packet.append(ResourcePacketContext.resourceRequest)
         packet.append(requestData)
 
+        if !overlapping || partsLeftInRound == 0 {
+            partsLeftInRound = windowManager.currentWindow
+            partsRequestedAt = Date()
+            bytesAtRoundStart = receivedBytes
+        }
+
         // Send via link (encrypts and sends)
         try await send(packet)
-        partsRequestedAt = Date()
-        bytesAtRoundStart = receivedBytes
+        if !overlapping { partsRequestedAt = Date() }
     }
+
+    /// On a fast link: note what has been overtaken, close the round if it is
+    /// complete, and ask for more before the line runs dry.
+    private func continueOverlappingRequests(after order: Int?) async throws {
+        var lost = false
+        if let order {
+            let overtaken = inFlight.filter { $0.value < order - ResourceConstants.OVERTAKEN_PARTS }
+            for index in overtaken.keys { inFlight[index] = nil }
+            if waitingForHMU, hashmapRequestOrder < order - ResourceConstants.OVERTAKEN_PARTS {
+                waitingForHMU = false
+                lost = true
+            }
+            lost = lost || !overtaken.isEmpty
+        }
+
+        partsLeftInRound -= 1
+        if partsLeftInRound <= 0 {
+            windowManager.onRoundCompleted(transferRate: completedRoundRate())
+            partsLeftInRound = windowManager.currentWindow
+            partsRequestedAt = Date()
+            bytesAtRoundStart = receivedBytes
+        }
+
+        if lost || inFlight.count <= windowManager.currentWindow / 2 {
+            try await requestNextParts()
+        }
+    }
+
+    /// What this transfer learned about the link. See `ResourceWindow.adopt`.
+    public var learnedWindow: ResourceWindow.Learned { windowManager.learned }
+
+    /// Start with what an earlier transfer on the same link learned.
+    public func adoptWindow(_ learned: ResourceWindow.Learned) { windowManager.adopt(learned) }
 
     /// Handle received part packet.
     ///
@@ -1336,30 +1424,30 @@ public actor Resource {
         let partData = Data(data)
         let contentHash = ResourceHashmap.partHash(partData, randomHash: rHash)
 
-        // Search hashmap for matching 4-byte hash
-        let hashLen = ResourceConstants.MAPHASH_LEN
-        var index: Int? = nil
-        for i in 0..<numParts {
-            let start = i * hashLen
-            let end = start + hashLen
-            guard end <= hmap.count else { break }
-            if hmap[start..<end] == contentHash {
-                index = i
-                break
-            }
-        }
+        // Look among the parts still missing first, from the first gap on, as
+        // Python does (Resource.py:882-887). What was asked for is right there,
+        // so this ends after a few entries however large the segment is. It
+        // also keeps a part whose 4-byte hash equals an earlier part's from
+        // being taken for a duplicate of it, for ever.
+        let known = min(numParts, partsReceived.count)
+        let missing = ResourceHashmap.findPartIndex(
+            for: contentHash, in: hmap, within: min(windowManager.height, known)..<known
+        ) { !partsReceived[$0] }
 
-        guard let foundIndex = index else {
+        // Failing that, one that is already here: a late duplicate.
+        guard let foundIndex = missing
+                ?? ResourceHashmap.findPartIndex(for: contentHash, in: hmap, within: 0..<known) else {
             throw ResourceError.transferFailed(
                 reason: "Part hash not found in hashmap"
             )
         }
 
-        // Store part (validates hash)
-        try receivePart(partData, at: foundIndex)
+        // The hash was checked by finding it.
+        let order = inFlight.removeValue(forKey: foundIndex)
+        storePart(partData, at: foundIndex)
 
         // Check if all parts received (don't use isComplete which has a state guard)
-        if partsReceived.allSatisfy({ $0 }) {
+        if partsReceivedCount == partsReceived.count {
             // All parts received, transition to assembling
             try transitionState(to: .assembling)
             return true
@@ -1387,8 +1475,11 @@ public actor Resource {
         // this condition alone would stall on the first lost part, and the old
         // permissive one alone spends a LoRa link's entire airtime budget on
         // requests.
-        if windowManager.outstanding == 0 {
+        if windowManager.isFast {
+            try await continueOverlappingRequests(after: order)
+        } else if windowManager.outstanding == 0 {
             windowManager.onRoundCompleted(transferRate: completedRoundRate())
+            partsLeftInRound = 0
             try await requestNextParts()
         }
 
@@ -1414,15 +1505,30 @@ public actor Resource {
     ///
     /// - Throws: ResourceError if state is invalid or send fails
     public func sendProof() async throws {
+        try await sendProof(try makeProof())
+    }
+
+    /// Send a proof made earlier by `makeProof()`.
+    func sendProof(_ packet: Data) async throws {
+        guard let send = sendCallback else {
+            throw ResourceError.transferFailed(reason: "No send callback set")
+        }
+
+        // Send via link (encrypts and sends as PROOF packet type)
+        try await send(packet)
+    }
+
+    /// The proof of this segment, ready to send.
+    ///
+    /// Separate from sending it because it covers the segment's own bytes,
+    /// which `takeMetadata()` and `setReassembledData(_:)` replace, while the
+    /// last proof of a transfer is only sent once the application has it all.
+    func makeProof() throws -> Data {
         guard state == .complete else {
             throw ResourceError.invalidState(
                 expected: "complete",
                 actual: "\(state)"
             )
-        }
-
-        guard let send = sendCallback else {
-            throw ResourceError.transferFailed(reason: "No send callback set")
         }
 
         guard let resourceHash = hash else {
@@ -1445,9 +1551,7 @@ public actor Resource {
         packet.append(ResourcePacketContext.resourceProof)
         packet.append(resourceHash)
         packet.append(proof)
-
-        // Send via link (encrypts and sends as PROOF packet type)
-        try await send(packet)
+        return packet
     }
 
     // MARK: - Part Reception (Inbound)
@@ -1480,6 +1584,11 @@ public actor Resource {
             }
         }
 
+        storePart(partData, at: index)
+    }
+
+    /// Keep a part whose hash and index have been checked.
+    private func storePart(_ partData: Data, at index: Int) {
         // A part that has already arrived is counted once, not twice.
         //
         // Python guards this before storing, before incrementing its received
@@ -1495,6 +1604,7 @@ public actor Resource {
         // Store part
         parts[index] = partData
         partsReceived[index] = true
+        partsReceivedCount += 1
 
         // Progress. This is the half of the watchdog that was missing: Python
         // refreshes the activity clock and refills the retry budget together on
@@ -1502,7 +1612,8 @@ public actor Resource {
         // allowance is spent across the whole transfer rather than per stall,
         // and a long lossy transfer dies of accumulated bad luck while it is
         // still making progress.
-        lastActivityAt = Date()
+        lastPartArrivedAt = Date()
+        lastActivityAt = lastPartArrivedAt
         retriesLeft = ResourceConstants.RETRY_LIMIT
         receivedBytes += partData.count
 
@@ -1647,7 +1758,10 @@ public actor Resource {
             guard let sentAt = advertisedAt, now.timeIntervalSince(sentAt) > deadline else {
                 return .idle
             }
-            guard advertisementRetriesLeft > 0 else { return fail() }
+            guard advertisementRetriesLeft > 0 else {
+                offerWentUnanswered = true
+                return fail()
+            }
             advertisementRetriesLeft -= 1
             // Re-advertising means re-sending the packet the peer never
             // answered — actually re-sending it. This used to refresh the
@@ -1692,7 +1806,11 @@ public actor Resource {
             // Asking again is what makes the strict `outstanding == 0` gate safe.
             waitingForHMU = false
             lastActivityAt = now
-            try? await requestNextParts()
+            if ResourceConstants.RETRY_LIMIT - retriesLeft >= ResourceConstants.STALLED_REQUESTS {
+                windowManager.onLinkStalled()
+            }
+            partsLeftInRound = 0
+            try? await requestNextParts(again: true)
             return .retried
 
         case .transferring where !isInbound:
@@ -1715,6 +1833,20 @@ public actor Resource {
         case .awaitingProof:
             // Sender: every part is out and the receiver has not signed for it.
             let attempt = ResourceConstants.PROOF_RETRY_LIMIT - proofRetriesLeft
+            // The proof is one packet, and on Wi-Fi it can simply be lost. A
+            // sender that has been moving parts quickly asks for it again
+            // quickly, a few times, before the long waits meant for radios.
+            if fastProofRequestsLeft > 0, let sentAt = lastPartSentAt, let start = advertisedAt,
+               Double(transferSize) > ResourceConstants.RATE_FAST * sentAt.timeIntervalSince(start) {
+                guard now.timeIntervalSince(lastProofRequestAt ?? sentAt)
+                        > rtt * ResourceConstants.PROOF_TIMEOUT_FACTOR + ResourceConstants.FAST_PROOF_GRACE else {
+                    return .idle
+                }
+                fastProofRequestsLeft -= 1
+                lastProofRequestAt = now
+                await requestProofAgain()
+                return .retried
+            }
             let deadline = rtt * ResourceConstants.PROOF_TIMEOUT_FACTOR
                 + ResourceConstants.SENDER_GRACE_TIME
                 + Double(attempt) * ResourceConstants.PER_RETRY_DELAY
@@ -1744,28 +1876,7 @@ public actor Resource {
             // preceded by the resource hash. Python does exactly this
             // (Resource.py:665-669) — pack the expected packet purely to learn
             // its hash, then ask for that hash.
-            if let link, let resourceHash = hash, let expectedProof {
-                var proofPayload = Data()
-                proofPayload.append(resourceHash)
-                proofPayload.append(expectedProof)
-                let header = PacketHeader(
-                    headerType: .header1,
-                    hasContext: false,
-                    hasIFAC: false,
-                    transportType: .broadcast,
-                    destinationType: .link,
-                    packetType: .proof,
-                    hopCount: 0
-                )
-                let expectedPacket = Packet(
-                    header: header,
-                    destination: await link.linkId,
-                    transportAddress: nil,
-                    context: ResourcePacketContext.resourceProof,
-                    data: proofPayload
-                )
-                try? await link.requestCachedPacket(hash: expectedPacket.getFullHash())
-            }
+            await requestProofAgain()
 
             lastPartSentAt = now
             return .retried
@@ -1775,6 +1886,32 @@ public actor Resource {
             // window before the app accepts. None of these are waiting on the
             // peer for something the watchdog could ask for again.
             return .idle
+        }
+    }
+
+    /// Ask the peer for the proof it has already sent.
+    private func requestProofAgain() async {
+        if let link, let resourceHash = hash, let expectedProof {
+            var proofPayload = Data()
+            proofPayload.append(resourceHash)
+            proofPayload.append(expectedProof)
+            let header = PacketHeader(
+                headerType: .header1,
+                hasContext: false,
+                hasIFAC: false,
+                transportType: .broadcast,
+                destinationType: .link,
+                packetType: .proof,
+                hopCount: 0
+            )
+            let expectedPacket = Packet(
+                header: header,
+                destination: await link.linkId,
+                transportAddress: nil,
+                context: ResourcePacketContext.resourceProof,
+                data: proofPayload
+            )
+            try? await link.requestCachedPacket(hash: expectedPacket.getFullHash())
         }
     }
 
@@ -1843,11 +1980,19 @@ public actor Resource {
     /// Deliberately not `calculateTransferRate`, which divides the resource's
     /// whole size by elapsed time and therefore reports a speed the link has
     /// never achieved.
+    ///
+    /// Measured up to the last part, not up to now. Up to now, the rate falls
+    /// for as long as nothing arrives, the deadline worked out from it moves
+    /// away as fast as the clock runs, and a part lost early in a transfer is
+    /// never asked for again.
     private var measuredRate: Double? {
-        guard receivedBytes > 0, let start = transferStartTime else { return nil }
-        let elapsed = Date().timeIntervalSince(start)
+        guard receivedBytes > 0, let start = transferStartTime, let last = lastPartArrivedAt else { return nil }
+        let elapsed = last.timeIntervalSince(start)
         guard elapsed > 0 else { return nil }
-        return Double(receivedBytes) / elapsed
+        let average = Double(receivedBytes) / elapsed
+        // One stall drags the average down for the rest of the transfer. A fast
+        // link has shown what it can do since.
+        return windowManager.isFast ? max(average, windowManager.lastRoundRate) : average
     }
 
     /// Throughput in bits/sec, falling back to what one RTT implies when
@@ -1955,10 +2100,10 @@ public actor Resource {
             throw ResourceError.partMissing(index: index)
         }
 
-        let startByte = index * ResourceConstants.MAPHASH_LEN
+        let startByte = hashmap.startIndex + index * ResourceConstants.MAPHASH_LEN
         let endByte = startByte + ResourceConstants.MAPHASH_LEN
 
-        guard endByte <= hashmap.count else {
+        guard endByte <= hashmap.endIndex else {
             throw ResourceError.partMissing(index: index)
         }
 
@@ -1971,15 +2116,13 @@ public actor Resource {
             guard state == .assembling || state == .awaitingProof || state == .complete else {
                 return false
             }
-            return partsReceived.allSatisfy { $0 }
+            return partsReceivedCount == partsReceived.count
         }
     }
 
     /// Count of received parts.
     public var receivedCount: Int {
-        get {
-            return partsReceived.filter { $0 }.count
-        }
+        partsReceivedCount
     }
 
     /// Assemble received parts into original data.
@@ -2012,6 +2155,7 @@ public actor Resource {
 
         // Step 1: Concatenate all parts
         var assembled = Data()
+        assembled.reserveCapacity(receivedBytes)
         for part in parts {
             guard let partData = part else {
                 throw ResourceError.transferFailed(reason: "Part is nil despite isComplete check")

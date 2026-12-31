@@ -180,9 +180,12 @@ public final class TCPTransport: Transport {
             connectionTimeoutWork = nil
             connection?.cancel()
             connection = nil
-            let wrappedError = TransportError.connectionWaiting(
-                host: host, port: port, reason: error.localizedDescription
-            )
+            let reason = error.localizedDescription
+            let wrappedError: TransportError = if case .posix(.ECONNREFUSED) = error {
+                .connectionRefused(host: host, port: port, reason: reason)
+            } else {
+                .connectionWaiting(host: host, port: port, reason: reason)
+            }
             updateState(.failed(wrappedError))
 
         case .failed(let error):

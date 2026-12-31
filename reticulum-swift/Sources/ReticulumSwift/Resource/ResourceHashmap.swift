@@ -55,7 +55,7 @@ public enum ResourceHashmap {
     ///   - index: Part index (0-based)
     /// - Returns: 4-byte expected hash from hashmap
     public static func getPartHash(from hashmap: Data, at index: Int) -> Data {
-        let startByte = index * ResourceConstants.MAPHASH_LEN
+        let startByte = hashmap.startIndex + index * ResourceConstants.MAPHASH_LEN
         let endByte = startByte + ResourceConstants.MAPHASH_LEN
         return hashmap[startByte..<endByte]
     }
@@ -84,8 +84,8 @@ public enum ResourceHashmap {
 
         // Hash each part
         for partIndex in 0..<totalParts {
-            let startOffset = partIndex * partSize
-            let endOffset = min(startOffset + partSize, data.count)
+            let startOffset = data.startIndex + partIndex * partSize
+            let endOffset = min(startOffset + partSize, data.endIndex)
             let partData = data[startOffset..<endOffset]
 
             let hash = partHash(partData, randomHash: randomHash)
@@ -143,8 +143,8 @@ public enum ResourceHashmap {
         }
 
         let endPart = min(startPart + maxLength, totalParts)
-        let startByte = startPart * ResourceConstants.MAPHASH_LEN
-        let endByte = endPart * ResourceConstants.MAPHASH_LEN
+        let startByte = hashmap.startIndex + startPart * ResourceConstants.MAPHASH_LEN
+        let endByte = hashmap.startIndex + endPart * ResourceConstants.MAPHASH_LEN
 
         return hashmap[startByte..<endByte]
     }
@@ -169,16 +169,32 @@ public enum ResourceHashmap {
     ///   - hashmap: Complete hashmap data
     /// - Returns: Part index, or nil if not found
     public static func findPartIndex(for partHash: Data, in hashmap: Data) -> Int? {
-        guard partHash.count == ResourceConstants.MAPHASH_LEN else { return nil }
+        findPartIndex(for: partHash, in: hashmap,
+                      within: 0..<(hashmap.count / ResourceConstants.MAPHASH_LEN))
+    }
 
-        let totalParts = hashmap.count / ResourceConstants.MAPHASH_LEN
-        for index in 0..<totalParts {
-            let expectedHash = getPartHash(from: hashmap, at: index)
-            if expectedHash == partHash {
-                return index
+    /// Find part index by hash, among some of the parts.
+    ///
+    /// Compares whole 4-byte entries in place. Taking a `Data` slice for each
+    /// one made this the most expensive step of handling a part.
+    ///
+    /// - Parameters:
+    ///   - partHash: 4-byte part hash to find
+    ///   - hashmap: Complete or partial hashmap data
+    ///   - range: Part indices to look at. Those past the hashmap are skipped.
+    ///   - condition: Which of them count, asked only for a matching hash
+    /// - Returns: The first matching part index, or nil
+    static func findPartIndex(for partHash: Data, in hashmap: Data, within range: Range<Int>,
+                              where condition: (Int) -> Bool = { _ in true }) -> Int? {
+        let size = ResourceConstants.MAPHASH_LEN
+        guard partHash.count == size else { return nil }
+        let wanted = partHash.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+        let range = range.clamped(to: 0..<(hashmap.count / size))
+        return hashmap.withUnsafeBytes { entries in
+            range.first {
+                entries.loadUnaligned(fromByteOffset: $0 * size, as: UInt32.self) == wanted && condition($0)
             }
         }
-        return nil
     }
 
     // MARK: - Collision Guard

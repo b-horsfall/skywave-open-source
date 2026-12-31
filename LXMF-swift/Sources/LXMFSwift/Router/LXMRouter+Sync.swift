@@ -40,7 +40,28 @@ extension LXMRouter {
     ///
     /// - Throws: LXMFError if propagation node not set, link fails, or sync fails
     public func syncFromPropagationNode() async throws {
-        guard let propagationNode = outboundPropagationNode else {
+        try await sync(from: outboundPropagationNode)
+    }
+
+    /// Collect mail from a node other than the one this router sends through,
+    /// without reporting it as this router's own sync.
+    ///
+    /// The delegate hears nothing about it, so the caller decides how it is
+    /// shown. Messages still arrive through the usual delivery callback. The
+    /// outbound node, and its stamp cost, are left alone. Not to be run at the
+    /// same time as another sync on this router: both use `syncState`.
+    ///
+    /// - Returns: how many new messages arrived.
+    public func collectMail(from node: Data) async throws -> Int {
+        syncIsQuiet = true
+        quietSyncNewMessages = 0
+        defer { syncIsQuiet = false }
+        try await sync(from: node)
+        return quietSyncNewMessages
+    }
+
+    private func sync(from node: Data?) async throws {
+        guard let propagationNode = node else {
             syncLogger.error("[SYNC] No outboundPropagationNode set")
             syncState.state = .noPath
             syncState.errorDescription = "No propagation node configured"
@@ -61,6 +82,8 @@ extension LXMRouter {
 
         let nodeHex = propagationNode.prefix(8).map { String(format: "%02x", $0) }.joined()
         syncLogger.info("[SYNC] Establishing link to \(nodeHex)")
+
+        lastSyncNotSaved = 0
 
         // Establish link to propagation node
         let link: Link
@@ -143,7 +166,7 @@ extension LXMRouter {
 
         if wantIds.isEmpty {
             // We have all messages already, just ACK
-            try await sendSyncAck(link: link, ackIds: transientIds)
+            if emptiesMailbox { try await sendSyncAck(link: link, ackIds: transientIds) }
             syncState.state = .complete
             syncState.lastSync = Date()
             notifySyncStateUpdate()
@@ -155,7 +178,8 @@ extension LXMRouter {
         syncLogger.info("[SYNC] WANT: \(wantIds.count) new, \(haveIds.count) have")
         let wantMsgpackArray: MessagePackValue = .array([
             .array(wantIds.map { .binary($0) }),
-            .array(haveIds.map { .binary($0) }),
+            // The node deletes these too. See `emptiesMailbox`.
+            .array(emptiesMailbox ? haveIds.map { .binary($0) } : []),
             .uint(UInt64(deliveryPerTransferLimitKB))
         ])
 
@@ -178,7 +202,7 @@ extension LXMRouter {
         let receivedMessages = parseMessageDataArray(wantResponse)
         syncLogger.info("[SYNC] Received \(receivedMessages.count) messages (\(wantResponse.count) bytes)")
 
-        // Process received messages through lxmfDelivery
+        // Process received messages through receiveDelivery
         var newMessageCount = 0
 
         // The IDs of messages we actually received, which is the only thing
@@ -189,6 +213,11 @@ extension LXMRouter {
 
         for (i, messageData) in receivedMessages.enumerated() {
             guard let outcome = await ingestPropagatedMessage(messageData, index: i) else {
+                continue
+            }
+            // Not acknowledged, so the node keeps it for the next sync.
+            guard outcome.saved else {
+                lastSyncNotSaved += 1
                 continue
             }
             if outcome.accepted {
@@ -223,7 +252,7 @@ extension LXMRouter {
 
         // Step 3: ACK - tell node to delete received messages
         syncLogger.info("[SYNC] ACK \(ackIds.count) messages (\(newMessageCount) new)")
-        try await sendSyncAck(link: link, ackIds: ackIds)
+        if emptiesMailbox { try await sendSyncAck(link: link, ackIds: ackIds) }
 
         // Complete
         syncState.leftOnNode = PropagationTransferState.left(offered: transientIds.count, held: haveIds.count, received: haveIdsToAck.count)
@@ -231,7 +260,7 @@ extension LXMRouter {
         syncState.lastSync = Date()
         notifySyncStateUpdate()
         notifySyncCompletion(newMessageCount: newMessageCount)
-        syncLogger.info("[SYNC] Complete: \(newMessageCount) new messages, \(self.syncState.leftOnNode) left on the node")
+        syncLogger.info("[SYNC] Complete: \(newMessageCount) new messages, \(self.syncState.leftOnNode) left on the node, \(self.lastSyncNotSaved) of them not saved")
     }
 
     // MARK: - Sync Helpers
@@ -304,11 +333,14 @@ extension LXMRouter {
     ///
     /// Returns nil when the bytes could not be used at all — too short, or
     /// undecryptable — matching the loop's previous `continue`.
+    ///
+    /// `saved` is false only for a good message this device could not write
+    /// down. The mailbox must not be told it arrived.
     func ingestPropagatedMessage(
         _ messageData: Data,
         index: Int = 0,
         method: LXDeliveryMethod = .propagated
-    ) async -> (accepted: Bool, transientID: Data, source: Data)? {
+    ) async -> (accepted: Bool, saved: Bool, transientID: Data, source: Data)? {
         // Propagated messages are encrypted at the LXMF layer:
         // Format: dest_hash(16) + encrypt(source_hash + signature + packed_payload)
         // The stamp was already stripped by the server before sending.
@@ -347,9 +379,9 @@ extension LXMRouter {
 
         // Messages pulled from a propagation node are PROPAGATED by definition;
         // the same bytes read off an `lxm://` link arrived on PAPER.
-        let accepted = await lxmfDelivery(decryptedMessage, method: method)
+        let delivery = await receiveDelivery(decryptedMessage, method: method)
 
-        // Received and handed to delivery, so it is safe for the node to drop
+        // Received and saved, or refused for good, so it is safe for the node to drop
         // this one. Computed from the bytes as received, which is what the node
         // has: it derives `transient_id` from the message *before* appending
         // the stamp (LXMRouter.py:2494 then :2513) and serves
@@ -370,12 +402,13 @@ extension LXMRouter {
         //
         // Recorded whether or not delivery accepted it: a message that was
         // rejected as a duplicate is still one this device has been offered and
-        // does not want offered forever.
-        rememberDelivered(transientId)
+        // does not want offered forever. One that could not be saved is the
+        // exception: it is wanted again.
+        if delivery != .notSaved { rememberDelivered(transientId) }
 
         // The sender's address leads the decrypted part: source_hash,
         // signature, payload.
-        return (accepted, transientId, Data(decryptedPayload.prefix(LXMFConstants.DESTINATION_LENGTH)))
+        return (delivery == .accepted, delivery != .notSaved, transientId, Data(decryptedPayload.prefix(LXMFConstants.DESTINATION_LENGTH)))
     }
 
     /// The node's refusal in this response, if it is one.
@@ -451,6 +484,7 @@ extension LXMRouter {
 
     /// Notify delegate of sync state change.
     private func notifySyncStateUpdate() {
+        guard !syncIsQuiet else { return }
         let state = syncState
         if let wrapper = delegateWrapper, let delegate = wrapper.delegate {
             Task { @MainActor in
@@ -461,6 +495,10 @@ extension LXMRouter {
 
     /// Notify delegate of sync completion.
     private func notifySyncCompletion(newMessageCount: Int) {
+        guard !syncIsQuiet else {
+            quietSyncNewMessages = newMessageCount
+            return
+        }
         if let wrapper = delegateWrapper, let delegate = wrapper.delegate {
             Task { @MainActor in
                 delegate.router(self, didCompleteSyncWithNewMessages: newMessageCount)

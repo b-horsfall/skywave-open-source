@@ -189,6 +189,16 @@ public enum LinkConstants {
 
     // MARK: - Computed Functions
 
+    /// How long a link may stay half set up before it is closed.
+    ///
+    /// Python's figure for a link opened to us (`Link.validate_request`):
+    /// `ESTABLISHMENT_TIMEOUT_PER_HOP * max(1, hops) + KEEPALIVE`.
+    ///
+    /// - Parameter hops: Hops to the other end, where 1 is a direct neighbour.
+    public static func establishmentTimeout(hops: Int) -> TimeInterval {
+        ESTABLISHMENT_TIMEOUT_PER_HOP * TimeInterval(max(1, hops)) + KEEPALIVE_MAX
+    }
+
     /// Calculate the keep-alive interval for a given RTT.
     ///
     /// The keep-alive interval scales with RTT to avoid excessive

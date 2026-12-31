@@ -25,7 +25,7 @@ private let routerLogger = Logger(subsystem: "net.reticulum.lxmf", category: "LX
 /// Resource callback handler for LXMF direct delivery over links.
 ///
 /// When a resource transfer completes on an LXMF delivery link, the
-/// assembled data is delivered to the router's lxmfDelivery handler.
+/// assembled data is delivered to the router, and proven once it is saved.
 ///
 /// Reference: Python LXMF/LXMRouter.py delivery_resource_concluded()
 final class LXMFResourceHandler: ResourceCallbacks, @unchecked Sendable {
@@ -35,30 +35,67 @@ final class LXMFResourceHandler: ResourceCallbacks, @unchecked Sendable {
         self.router = router
     }
 
-    func resourceConcluded(_ resource: Resource) async {
-        // Only a resource that concluded complete is a message. A failed or
-        // cancelled one may still hold partly assembled bytes. Upstream
-        // LXMF-swift 917af5a.
+    /// Delivers the message before the transfer is proven, so that the proof
+    /// says it was saved. Python delivers in `delivery_resource_concluded`,
+    /// after the proof.
+    func resourceAssembled(_ resource: Resource) async -> Bool {
+        // Only a resource that completed is a message. A failed or cancelled
+        // one may still hold partly assembled bytes. Upstream LXMF-swift
+        // 917af5a.
         guard await resource.state == .complete else {
-            routerLogger.warning("Resource concluded without completing; not delivering")
-            return
+            routerLogger.warning("Resource assembled without completing; not delivering")
+            return false
         }
         // Get assembled data from the completed resource
         guard let data = await resource.assembledData else {
-            routerLogger.warning("Resource concluded but no assembled data available")
-            return
+            routerLogger.warning("Resource assembled but no data available")
+            return false
         }
 
         routerLogger.info("Resource transfer complete, delivering \(data.count) bytes to LXMF")
         // Resource transfers always travel over an established link, so this is
         // unambiguously a DIRECT delivery. Python: delivery_resource_concluded()
         // calls lxmf_delivery(..., method=LXMessage.DIRECT). LXMRouter.py:1878.
-        let accepted = await router.lxmfDelivery(data, method: .direct)
-        routerLogger.info("lxmfDelivery returned accepted=\(accepted)")
+        //
+        // A resource has no single packet to read an interface off, so the
+        // link it ran over stands in: every part arrived on the interface the
+        // link is attached to. Skywave patch; before it, every photo arrived
+        // with no interface at all.
+        let interface: String?
+        if let link = await resource.link {
+            interface = await link.attachedInterfaceId
+        } else {
+            interface = nil
+        }
+        let outcome = await router.receiveDelivery(
+            data,
+            physicalStats: interface.map { PhysicalStats(receivingInterface: $0) },
+            method: .direct
+        )
+        routerLogger.info("Resource delivery: \(String(describing: outcome))")
+        return await router.confirms(outcome, of: data)
     }
 }
 
 extension LXMRouter {
+
+    // MARK: - Inbound size limit
+
+    /// The largest message taken over a direct link. Python's default is 1 MB
+    /// (`DELIVERY_LIMIT`); this is higher because a photo or video too big for
+    /// a mailbox is sent directly. Only an incoming transfer is held to it: a
+    /// mailbox sync states its own limit (`deliveryPerTransferLimitKB`).
+    public static let maxDeliveryBytes = 100_000_000
+
+    /// Room for messages still arriving, for the whole process. Every router
+    /// uses the same one, so several identities don't multiply it.
+    ///
+    /// The background number is lower because iOS closes the biggest apps
+    /// first when a phone runs short of memory.
+    public static let sharedInboundTransferBudget = InboundTransferBudget(
+        maxTransferBytes: maxDeliveryBytes,
+        maxTotalBytes: maxDeliveryBytes * 2,
+        maxBackgroundBytes: maxDeliveryBytes / 2)
 
     // MARK: - Delivery Destinations
 
@@ -89,6 +126,8 @@ extension LXMRouter {
             throw LXMFError.transportNotAvailable
         }
 
+        // `deliveryPacket` sends the proof, once the message is saved.
+        await transport.setOwnerSendsProofs(for: destination.hash)
         await transport.registerDestination(destination)
         routerLogger.info("Registered destination with transport")
 
@@ -113,8 +152,13 @@ extension LXMRouter {
         // we need to accept resources (large LXMF messages sent via Resource transfer).
         // Reference: Python LXMF/LXMRouter.py delivery_link_established() lines 1847-1852
         let resourceHandler = LXMFResourceHandler(router: self)
+        let budget = inboundTransferBudget
         await transport.registerDestinationLinkCallback(for: destination.hash) { [resourceHandler] (link: Link) async in
             routerLogger.info("Inbound link established, configuring resource handling")
+            // Before the strategy that accepts: Python refuses an oversize
+            // delivery by its advertised size (LXMRouter.py
+            // `delivery_resource_advertised`).
+            await link.setInboundTransferBudget(budget)
             await link.setResourceStrategy(.acceptAll)
             await link.setResourceCallbacks(resourceHandler)
             routerLogger.debug("Resource strategy=acceptAll, callbacks set")
@@ -125,10 +169,14 @@ extension LXMRouter {
     /// Handle delivery packet received for LXMF destination.
     ///
     /// This is called when a packet arrives for a registered LXMF destination.
-    /// IMPORTANT: Sends delivery proof FIRST, then unpacks and validates the message.
+    /// The delivery proof is sent LAST, and not at all for a message that could
+    /// not be saved, so that its sender tries again. Nor for one from somebody
+    /// blocked, or one dropped for want of a stamp: a proof reads as Delivered.
+    /// Anything else refused for good is still proven: the packet arrived, and
+    /// sending it again changes nothing.
     ///
-    /// Reference: Python LXMF/LXMRouter.py delivery_packet() lines 1817-1818
-    /// The proof is sent immediately upon packet reception, before message validation.
+    /// Python proves first (LXMF/LXMRouter.py delivery_packet() lines 1817-1818).
+    /// See port-deviations.md.
     ///
     /// - Parameters:
     ///   - data: Packet data
@@ -137,12 +185,7 @@ extension LXMRouter {
         let destHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
         routerLogger.info("deliveryPacket: destType=\(String(describing: packet.header.destinationType)), destHash=\(destHex), dataLen=\(data.count)")
 
-        // STEP 1: Send delivery proof IMMEDIATELY (before unpacking)
-        // Reference: Python Packet.prove() -> Identity.prove()
-        // The proof proves we received the packet by signing its hash
-        await sendDeliveryProof(for: packet)
-
-        // STEP 2: Reconstruct full LXMF data based on packet type and classify the
+        // STEP 1: Reconstruct full LXMF data based on packet type and classify the
         // delivery method. Mirrors Python LXMRouter.delivery_packet() lines 1820-1828:
         //   if packet.destination_type != RNS.Destination.LINK: method = OPPORTUNISTIC
         //   else:                                                method = DIRECT
@@ -165,16 +208,26 @@ extension LXMRouter {
             routerLogger.debug("Link delivery: using data as-is, lxmfData len=\(lxmfData.count)")
         }
 
-        // STEP 3: Route to delivery handler for unpacking and validation
+        // STEP 2: Route to delivery handler for unpacking and validation
         // What the radio measured for this packet, where the connection it
         // came in on takes readings; absent otherwise. Python does the same in
         // `delivery_packet` (`get_packet_rssi`/`_snr`/`_q` by packet hash).
         let radio = await transport?.radioStats(forPacketHash: packet.getFullHash())
+        // The header count is what the last transport node wrote: 0 from a
+        // neighbour, one more per node that forwarded it. This stack does not
+        // increment on receipt (Python does, `packet.hops += 1`), so the +1
+        // here gives the path table's convention, where 1 means direct.
         let stats = PhysicalStats(rssi: radio?.rssi, snr: radio?.snr, q: radio?.quality,
-                                  receivingInterface: packet.receivingInterface)
-        routerLogger.info("Calling lxmfDelivery() with \(lxmfData.count) bytes, method=\(String(describing: method)), interface=\(packet.receivingInterface ?? "nil")")
-        let accepted = await lxmfDelivery(lxmfData, physicalStats: stats, method: method)
-        routerLogger.info("lxmfDelivery() returned accepted=\(accepted)")
+                                  receivingInterface: packet.receivingInterface,
+                                  hops: Int(packet.header.hopCount) + 1)
+        routerLogger.info("Delivering \(lxmfData.count) bytes, method=\(String(describing: method)), interface=\(packet.receivingInterface ?? "nil")")
+        let outcome = await receiveDelivery(lxmfData, physicalStats: stats, method: method)
+        routerLogger.info("Packet delivery: \(String(describing: outcome))")
+
+        // STEP 3: Confirm it, by signing the packet's hash
+        // Reference: Python Packet.prove() -> Identity.prove()
+        guard confirms(outcome, of: lxmfData) else { return }
+        await sendDeliveryProof(for: packet)
     }
 
     /// Send a delivery proof for a received packet.
@@ -327,7 +380,7 @@ extension LXMRouter {
     /// stamp was indistinguishable from one that does not — and Skywave's
     /// messages to it would be dropped on arrival with nothing on this side
     /// explaining why.
-    func parseStampCostFromAppData(_ appData: Data) -> Int? {
+    func parseStampCostFromAppData(_ appData: Data) -> Double? {
         guard let first = appData.first else { return nil }
         let isNewFormat = (first >= 0x90 && first <= 0x9F) || first == 0xDC
         guard isNewFormat else { return nil }
@@ -352,13 +405,13 @@ extension LXMRouter {
         // asks `LXStamper` for a stamp with 1.79 billion leading zero bits.
         guard !Self.looksLikePropagationAnnounce(elements) else { return nil }
 
-        let parsed: Int
-        switch elements[1] {
-        case .uint(let cost): parsed = Int(clamping: cost)
-        case .int(let cost): parsed = Int(clamping: cost)
-        case .null: return nil
-        default: return nil
-        }
+        // LXMF 1.3 announces `[name, ceil(cost), functionality, cost]`: element
+        // [3], when it is a number, is the real (possibly fractional) cost and
+        // wins over the rounded-up [1] (LXMF.py `stamp_cost_from_app_data`).
+        let parsed: Double
+        if elements.count > 3, let real = Self.number(elements[3]) { parsed = real }
+        else if let whole = Self.number(elements[1]) { parsed = whole }
+        else { return nil }
 
         // The bound Python states and this port had dropped.
         //
@@ -373,8 +426,28 @@ extension LXMRouter {
         // A cost this side of the bound but still large is merely expensive,
         // which is the peer's prerogative to ask and `handleOutbound`'s caller
         // to wear.
-        guard parsed >= 1, parsed < 255 else { return nil }
-        return parsed
+        return Self.acceptedStampCost(parsed)
+    }
+
+    /// A msgpack number of any width as a Double; nil for anything else.
+    static func number(_ value: LXMFMessagePackValue) -> Double? {
+        switch value {
+        case .uint(let v): return Double(v)
+        case .int(let v): return Double(v)
+        case .float(let v): return v.isFinite ? Double(v) : nil
+        case .double(let v): return v.isFinite ? v : nil
+        default: return nil
+        }
+    }
+
+    /// A learned cost as it is kept: above 0 and below 255 (beyond 255 no stamp
+    /// can exist), quantised to 1/256 as RNS 1.6 does (`quantize_cost`). Costs
+    /// above `Stamps.costCap` are kept as heard, so the ceiling refuses them
+    /// with the peer's own number rather than a clamped one.
+    static func acceptedStampCost(_ cost: Double) -> Double? {
+        guard cost.isFinite, cost > 0, cost < 255 else { return nil }
+        let kept = cost <= Stamps.costCap ? Stamps.quantizeCost(cost) : cost
+        return kept > 0 ? kept : nil
     }
 
     /// Whether these elements are a propagation-node announce rather than a

@@ -148,7 +148,10 @@ final class PathTableAcceptanceTests: XCTestCase {
         XCTAssertTrue(result, "Worse hops should be accepted when path is expired and blob is new")
     }
 
-    func testWorseHopsExpiredPathDuplicateBlobRejected() async throws {
+    /// Python refuses this only until its next table cull, at most five seconds
+    /// later, when the expired entry goes and the same announce is new again.
+    /// This table keeps the entry for its keys, so it has to accept it here.
+    func testWorseHopsExpiredPathDuplicateBlobAccepted() async throws {
         let table = PathTable()
         let destHash = Data(repeating: 0x22, count: 16)
         let blob = makeBlob(timestamp: 1000)
@@ -161,7 +164,7 @@ final class PathTableAcceptanceTests: XCTestCase {
 
         let worseEntry = makeDummyEntry(destHash: destHash, hopCount: 5, blob: blob)
         let result = await table.record(entry: worseEntry)
-        XCTAssertFalse(result, "Worse hops with duplicate blob should be rejected even when expired")
+        XCTAssertTrue(result, "An expired path must not turn down an answer to a request for a new one")
     }
 
     // MARK: - Path 4: Worse hops + not expired + fresher emission + new blob

@@ -64,14 +64,19 @@ extension LXMRouter {
             destIdentityHash = localIdentity.hash
             propLogger.info("[PROP_SEND] Resolving \(destHashHex) via local delivery destination")
         } else {
-            guard let pathTable = self.pathTable else {
-                throw LXMFError.transportNotAvailable
-            }
-            guard let destPathEntry = await pathTable.lookup(destinationHash: Data(destHash)) else {
-                propLogger.error("[PROP_SEND] No path entry for recipient \(destHashHex); LXMessage cannot be encrypted to recipient")
+            // The recipient's keys, not a path to them. A message for the
+            // mailbox goes to the node, so whether this device can reach the
+            // recipient right now says nothing about whether it can encrypt to
+            // them — Python reads `Identity.recall(hash)`, which outlives the
+            // path. Asking `lookup` here, which hides an expired path, refused
+            // the mailbox exactly when it is the only way through: a peer whose
+            // path had lapsed, or who was last heard through a message rather
+            // than an announce.
+            guard let known = await recipientIdentity(for: Data(destHash)) else {
+                propLogger.error("[PROP_SEND] Keys for recipient \(destHashHex) not known; LXMessage cannot be encrypted to recipient")
                 throw LXMFError.noPath
             }
-            destIdentity = try Identity(publicKeyBytes: destPathEntry.publicKeys)
+            destIdentity = known
             destIdentityHash = destIdentity.hash
         }
 
@@ -85,6 +90,49 @@ extension LXMRouter {
         return lxmData
     }
 
+
+    /// A packed message as a mailbox takes it: encrypted to its recipient, with
+    /// the stamp the mailbox asks for on the end.
+    private func stampedForMailbox(_ packed: Data, stampCost: Double, nonExpanded: Bool) async throws -> Data {
+        let lxmData = try await encryptedToRecipient(packed)
+
+        // Generate proper propagation stamp using LXStamper.
+        // Python LXStamper.validate_pn_stamp() extracts stamp as last 32 bytes,
+        // computes transient_id = SHA256(lxm_data), builds workblock with 1000 rounds,
+        // then validates SHA256(workblock + stamp) has enough leading zero bits.
+        let transientId = Hashing.fullHash(lxmData)  // SHA256 of lxm_data (without stamp)
+        let stampBytes: Data
+        if stampCost > 0 {
+            // The node's announce sets this, so it gets the same ceiling as a
+            // recipient's cost.
+            guard stampCost <= Double(stampCostCeiling) else {
+                throw LXMFError.stampCostTooHigh(cost: stampCost, mailbox: true)
+            }
+            let (stamp, rounds) = await generateStamp(
+                messageID: transientId,
+                cost: stampCost,
+                expandRounds: nonExpanded ? LXStamper.EXPAND_ROUNDS_NONE : LXStamper.EXPAND_ROUNDS_PN
+            )
+            guard let stamp else {
+                if Task.isCancelled || isShutdown { throw CancellationError() }
+                // Same refusal as the delivery path. A propagation node's cost
+                // arrives in its announce and is not bounded at parse, so an
+                // absurd one reaches the stamper and is refused there; sending
+                // zeroes would burn the whole retry budget against a node that
+                // rejects every attempt.
+                propLogger.error("[PROP_SEND_STAMP] refused at cost \(stampCost) — not sending an unstamped message")
+                throw LXMFError.stampGenerationFailed(cost: stampCost)
+            }
+            stampBytes = stamp
+            propLogger.info("[PROP_SEND_STAMP] cost=\(stampCost) rounds=\(rounds) lxmData_len=\(lxmData.count) tid=\(transientId.prefix(8).map { String(format: "%02x", $0) }.joined()) stamp=\(stampBytes.prefix(8).map { String(format: "%02x", $0) }.joined())")
+        } else {
+            // Cost 0: any stamp passes, but still needs proper format (32 bytes)
+            stampBytes = Data((0..<LXStamper.STAMP_SIZE).map { _ in UInt8.random(in: 0...255) })
+            propLogger.warning("[PROP_SEND_STAMP] cost=0 — sending RANDOM stamp; lxmd will likely reject if it requires non-zero cost")
+        }
+
+        return lxmData + stampBytes
+    }
 
     /// Send message via propagation node (store-and-forward).
     ///
@@ -127,47 +175,25 @@ extension LXMRouter {
         //   lxmf_data = packed[:DEST_LEN] + pn_encrypted_data
         //   propagation_packed = msgpack([timestamp, [lxmf_data]])
 
-        let lxmData = try await encryptedToRecipient(packed)
-
-        // Generate proper propagation stamp using LXStamper.
-        // Python LXStamper.validate_pn_stamp() extracts stamp as last 32 bytes,
-        // computes transient_id = SHA256(lxm_data), builds workblock with 1000 rounds,
-        // then validates SHA256(workblock + stamp) has enough leading zero bits.
-        let stampCost = propagationStampCost
-
-        let transientId = Hashing.fullHash(lxmData)  // SHA256 of lxm_data (without stamp)
-        let stampBytes: Data
-        if stampCost > 0 {
-            // The node's announce sets this, so it gets the same ceiling as a
-            // recipient's cost.
-            guard stampCost <= stampCostCeiling else {
-                throw LXMFError.stampCostTooHigh(cost: stampCost, mailbox: true)
-            }
-            let (stamp, rounds) = await generateStamp(
-                messageID: transientId,
-                cost: stampCost,
-                expandRounds: LXStamper.EXPAND_ROUNDS_PN
-            )
-            guard let stamp else {
-                if Task.isCancelled || isShutdown { throw CancellationError() }
-                // Same refusal as the delivery path. A propagation node's cost
-                // arrives in its announce and is not bounded at parse, so an
-                // absurd one reaches the stamper and is refused there; sending
-                // zeroes would burn the whole retry budget against a node that
-                // rejects every attempt.
-                propLogger.error("[PROP_SEND_STAMP] refused at cost \(stampCost) — not sending an unstamped message")
-                throw LXMFError.stampGenerationFailed(cost: stampCost)
-            }
-            stampBytes = stamp
-            propLogger.info("[PROP_SEND_STAMP] cost=\(stampCost) rounds=\(rounds) lxmData_len=\(lxmData.count) tid=\(transientId.prefix(8).map { String(format: "%02x", $0) }.joined()) stamp=\(stampBytes.prefix(8).map { String(format: "%02x", $0) }.joined())")
+        // Encrypted and stamped once per message. Encryption is different each
+        // time, so doing it again for a retry paid for a new stamp, up to eight
+        // times over, and left the mailbox holding a second copy whenever it
+        // was only its answer that was lost.
+        let cost = propagationStampCost, nonExpanded = propagationAcceptsNonExpanded
+        let lxmfData: Data
+        if let kept = mailboxCopies.first(where: {
+            $0.hash == message.hash && $0.cost == cost && $0.nonExpanded == nonExpanded
+        }) {
+            lxmfData = kept.data
         } else {
-            // Cost 0: any stamp passes, but still needs proper format (32 bytes)
-            stampBytes = Data((0..<LXStamper.STAMP_SIZE).map { _ in UInt8.random(in: 0...255) })
-            propLogger.warning("[PROP_SEND_STAMP] cost=0 — sending RANDOM stamp; lxmd will likely reject if it requires non-zero cost")
+            lxmfData = try await stampedForMailbox(packed, stampCost: cost, nonExpanded: nonExpanded)
+            // The few most recent, and only what is small enough to hold on to.
+            mailboxCopies.removeAll { $0.hash == message.hash }
+            if lxmfData.count <= 1_000_000 {
+                mailboxCopies.append((message.hash, cost, nonExpanded, lxmfData))
+                if mailboxCopies.count > 16 { mailboxCopies.removeFirst() }
+            }
         }
-
-        var lxmfData = lxmData
-        lxmfData.append(stampBytes)
 
         // Build propagation_packed = msgpack([timestamp, [lxmf_data + stamp]])
         let timestamp = message.timestamp != 0 ? message.timestamp : Date().timeIntervalSince1970
@@ -179,6 +205,7 @@ extension LXMRouter {
         // Get or establish link to propagation node
         let link = try await getOrEstablishPropagationLink(to: propagationNode, transport: transport)
         if isCancelled(message.hash) { throw LXMFError.invalidStateTransition(from: .outbound, to: .cancelled) }
+        await transport.logRoute(of: "mailbox send", to: propagationNode, link: link)
 
         // Do NOT identify on the delivery link.
         //
@@ -207,6 +234,10 @@ extension LXMRouter {
         // Send based on size (Python: LINK_PACKET_MAX_CONTENT = RNS.Link.MDU = 431)
         if propagationPayload.count <= LXMFConstants.LINK_PACKET_MDU {
             // Small enough for link DATA packet
+            guard let signingKey = await link.peerSigningKey else {
+                pendingPropagationSends.removeAll { $0 == inFlightHash }
+                throw LXMFError.linkFailed("no key to check the mailbox's proof with")
+            }
             let encrypted = try await link.encrypt(propagationPayload)
             let linkId = await link.linkId
 
@@ -235,11 +266,13 @@ extension LXMRouter {
                 try await transport.sendLinkData(packet: packet)
             } catch {
                 pendingPropagationSends.removeAll { $0 == inFlightHash }
+                if Self.neverLeft(error) { await transport.linkWouldNotSend(link) }
                 throw error
             }
 
             // Wait for proof from propagation node (confirms message accepted)
-            let proved = await transport.waitForPacketProof(packetHash: packetHash, timeout: 15)
+            let proved = await transport.waitForPacketProof(
+                ExpectedProof(packetHash: packetHash, signingKey: signingKey), timeout: 15)
 
             // After the proof wait, check whether a STAMP rejection
             // signal landed for this message. The signal handler
@@ -307,8 +340,10 @@ extension LXMRouter {
 
             let resource: Resource
             do {
+                // `app_flag=True`, as LXMF 1.3 `LXMessage.__as_resource`: a
+                // `from_static_only` node refuses uploads without it.
                 resource = try await link.sendResource(
-                    data: propagationPayload, requestId: nil, isResponse: false
+                    data: propagationPayload, requestId: nil, isResponse: false, appFlag: true
                 )
             } catch {
                 // sendResource threw before we could register the
@@ -317,6 +352,7 @@ extension LXMRouter {
                 // ERROR_INVALID_STAMP signal doesn't pop a hash that
                 // belongs to a send we never actually started.
                 pendingPropagationSends.removeAll { $0 == inFlightHash }
+                if Self.neverLeft(error) { await transport.linkWouldNotSend(link) }
                 throw error
             }
 
@@ -453,7 +489,19 @@ extension LXMRouter {
         propLogger.error("[PROP_LINK] Link initiated, waiting for active state...")
 
         // Wait for link to become active
-        try await waitForPropagationLinkActive(link, timeout: PropagationConstants.LINK_TIMEOUT)
+        do {
+            try await waitForPropagationLinkActive(link, timeout: PropagationConstants.LINK_TIMEOUT)
+        } catch {
+            // As in `getOrEstablishLink`: a link that never came up says the
+            // route to the mailbox is stale.
+            await transport.unregisterLink(linkId: await link.linkId)
+            propagationLinks.removeValue(forKey: nodeHash)
+            if await !transport.transportEnabled {
+                await pathTable.expirePath(destinationHash: nodeHash)
+            }
+            requestPath(nodeHash, automated: true)
+            throw error
+        }
 
         return link
     }

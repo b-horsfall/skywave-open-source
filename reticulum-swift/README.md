@@ -59,7 +59,7 @@ Features that exist in the Python reference but are not yet implemented:
 | Feature | Priority | Description |
 |---------|----------|-------------|
 | Request handlers | Medium | Server-side request handler registration and dispatch (client-side works) |
-| Tunnels | Medium | Tunnel synthesis and persistence for transport nodes |
+| Tunnels | Medium | Tunnel handling and persistence for transport nodes (TCP clients already send the synthesis packet) |
 | Interface discovery | Medium | `InterfaceAnnouncer`/`InterfaceDiscovery` for discovering remote interfaces |
 | Blackhole system | Medium | Network-wide identity blacklisting (BLE has per-peer blacklist) |
 | TCP Server | Low | Accept incoming TCP connections (currently client/relay only) |
@@ -119,7 +119,7 @@ await transport.announce(destination: dest)
 ## Acknowledgements
 - This work was partially funded by the [Solarpunk Pioneers Fund](https://solarpunk-pioneers.org)
 - K8 and 405nm for generously donating for an iPhone
-- [Reticulum](https://reticulum.network), [LXMF](https://github.com/markqvist/LXMF) and [LXST](https://github.com/markqvist/LXST) by Mark Qvist
+- [Reticulum](https://reticulum.network) and [LXMF](https://github.com/markqvist/LXMF) by Mark Qvist
 
 ## License
 

@@ -127,7 +127,7 @@ public actor AnnounceHandler {
     ///
     /// Processing steps:
     /// 1. Compute announce hash for deduplication
-    /// 2. Check if already seen (return .ignored if so)
+    /// 2. Check if already seen (return .ignored if so and the path is live)
     /// 3. Check hop limit (return .ignored if exceeded)
     /// 4. Parse and validate announce (signature verification)
     /// 5. Record path in path table with mode-specific expiration
@@ -150,9 +150,17 @@ public actor AnnounceHandler {
         // 1. Compute announce hash for deduplication
         let announceHash = computeAnnounceHash(packet)
 
-        // 2. Check deduplication
-        if seenAnnounces.contains(announceHash) {
+        // 2. Check deduplication. A repeat still counts when there is no route:
+        // it can be a hub's answer to a request for one, and Python's own
+        // duplicate filter lets announces through for the path table to judge.
+        if seenAnnounces.contains(announceHash), await pathTable.hasPath(for: packet.destination) {
             logger.debug("Ignored: already seen")
+            // Validated when first seen; only the interface can be news.
+            if await pathTable.adoptBetterCopy(
+                of: packet.data, for: packet.destination, interfaceId: interfaceId,
+                hopCount: packet.header.hopCount + 1, nextHop: nextHop(of: packet)) {
+                logger.info("Moved a route to \(interfaceId, privacy: .public), which carried the same announce")
+            }
             return .ignored(reason: .alreadySeen)
         }
 
@@ -214,26 +222,13 @@ public actor AnnounceHandler {
         // For PLAIN destinations, we need to handle missing public keys
         let publicKeys = parsed.publicKeys ?? Data(repeating: 0, count: 64)
 
-        // Extract nextHop from announces
-        // - HEADER_2 packets: use transportAddress (the transport node that relayed)
-        // - HEADER_1 packets with hops > 0: use destination hash (mirrors Python's received_from = destination_hash)
-        //   This enables HEADER_2 conversion for multi-hop routing even when transport node is unknown
-        let nextHop: Data?
-        if packet.header.headerType == .header2, let transportAddr = packet.transportAddress {
-            nextHop = transportAddr
-        } else if packet.header.hopCount > 0 {
-            // Python behavior: for HEADER_1 announces, received_from = destination_hash
-            // This allows HEADER_2 routing to work - the relay will forward appropriately
-            nextHop = parsed.destinationHash
-        } else {
-            nextHop = nil
-        }
+        let nextHop = nextHop(of: packet)
 
         // Debug: Log announce header type and nextHop extraction
-        let destHex = parsed.destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let destHex = parsed.destinationHash.prefix(8).logHex
         logger.debug("Announce processing: dest=\(destHex), headerType=\(String(describing: packet.header.headerType)), hopCount=\(packet.header.hopCount)")
         if let nh = nextHop {
-            let nhHex = nh.prefix(8).map { String(format: "%02x", $0) }.joined()
+            let nhHex = nh.prefix(8).logHex
             if packet.header.headerType == .header2 {
                 logger.debug("HEADER_2 announce: nextHop=\(nhHex) (from transportAddress)")
             } else {
@@ -251,7 +246,7 @@ public actor AnnounceHandler {
             hopCount: packet.header.hopCount + 1, // Increment for next hop
             expiration: interfaceMode.pathExpiration,
             ratchet: parsed.ratchet,  // Pass ratchet for forward secrecy encryption
-            appData: parsed.appData,
+            appData: parsed.applicationData,  // 1.6 extension block stripped
             nextHop: nextHop,  // Pass transport address for multi-hop routing
             announceData: packet.data  // Cache raw announce payload for path responses
         )
@@ -292,6 +287,15 @@ public actor AnnounceHandler {
     /// - Returns: 32-byte SHA256 packet hash
     private func computeAnnounceHash(_ packet: Packet) -> Data {
         return packet.getFullHash()
+    }
+
+    /// Whom to route through, going by an announce.
+    /// - HEADER_2: the transport node that relayed it.
+    /// - HEADER_1 with hops > 0: the destination hash, as Python's
+    ///   `received_from`. HEADER_2 conversion then works with the relay unknown.
+    private func nextHop(of packet: Packet) -> Data? {
+        if packet.header.headerType == .header2, let relay = packet.transportAddress { return relay }
+        return packet.header.hopCount > 0 ? packet.destination : nil
     }
 
     /// Add an announce hash to the seen set, pruning if needed.

@@ -68,9 +68,9 @@ final class StampCeilingTests: XCTestCase {
             } catch { outcome.set("\(error)") }
         }
         await router.shutdown()
-        XCTAssertEqual(outcome.value, "refused \(cost) false")
+        XCTAssertEqual(outcome.value, "refused \(Double(cost)) false")
         XCTAssertEqual(LXMFError.stampCostTooHigh(cost: 30, mailbox: false).errorDescription,
-                       "This person's inbox asks for more work than Skywave will do for one message (cost 30).")
+                       "This person's inbox asks for more work than Hail will do for one message (cost 30).")
     }
 
     func testAnOrdinaryCostIsStillPaid() async throws {
@@ -95,7 +95,8 @@ final class StampCeilingTests: XCTestCase {
         await router.setStampCostCeilingForTests(250)
         let costly = (0 ..< 3).map { Data(repeating: 0x30 + UInt8($0), count: 16) }
         for peer in costly {
-            await router.cacheStampCost(fromAppData: announce(cost: 250), for: peer)
+            // 100 is `Stamps.costCap`: the most the stamper will try (RNS 1.6 refuses above it), never finishing.
+            await router.cacheStampCost(fromAppData: announce(cost: 100), for: peer)
         }
 
         let ended = OutcomeBox()

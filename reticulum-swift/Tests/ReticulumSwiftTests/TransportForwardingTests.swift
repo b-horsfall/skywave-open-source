@@ -12,6 +12,7 @@
 //
 
 import XCTest
+import CryptoKit
 @testable import ReticulumSwift
 
 final class TransportForwardingTests: XCTestCase {
@@ -25,7 +26,7 @@ final class TransportForwardingTests: XCTestCase {
     /// Link table entry semantics after LINKREQUEST(hopCount=1):
     ///   takenHops = 2 (post-increment), remainingHops = 2 (pathEntry.hopCount)
     ///   receivingInterfaceId = "interface-a", outboundInterfaceId = "interface-b"
-    private func makeForwardingTransport() async throws -> (
+    private func makeForwardingTransport(publicKeys: Data = Data()) async throws -> (
         transport: ReticulumTransport,
         interfaceA: MockInterface,
         interfaceB: MockInterface,
@@ -39,7 +40,7 @@ final class TransportForwardingTests: XCTestCase {
         let pathTable = PathTable()
         let entry = PathEntry(
             destinationHash: destHash,
-            publicKeys: Data(),  // Empty: skip D1 signature validation in tests
+            publicKeys: publicKeys,  // Empty: skip D1 signature validation in tests
             interfaceId: "interface-b",
             hopCount: 2,
             randomBlob: Data(repeating: 0x22, count: 10),
@@ -233,6 +234,32 @@ final class TransportForwardingTests: XCTestCase {
         // Link table timestamp should be updated (forwardLinkData touches it).
         let linkTableAfterProof = await transport.linkTable
         XCTAssertNotNil(linkTableAfterProof[linkId], "Link table entry should still exist")
+    }
+
+    /// The proof's fields are read relative to where its data starts, so one
+    /// that arrives as a slice of a larger buffer is checked like any other.
+    func testLinkProofInASliceIsValidated() async throws {
+        let responder = Identity()
+        let (transport, interfaceA, _, destHash, transportId) =
+            try await makeForwardingTransport(publicKeys: responder.publicKeys)
+        let forwarded = await setupLinkTable(transport, destHash: destHash, transportId: transportId)
+        let linkId = try XCTUnwrap(forwarded)
+        _ = await interfaceA.drainSentPackets()
+
+        let proof = try LinkProof.create(
+            linkId: linkId, ephemeralEncryptionPublicKey: Curve25519.KeyAgreement.PrivateKey().publicKey,
+            destinationIdentity: responder)
+        let sliced = (Data(repeating: 0xEE, count: 7) + proof).dropFirst(7)
+        let packet = Packet(
+            header: PacketHeader(headerType: .header1, hasContext: false, transportType: .broadcast,
+                                 destinationType: .link, packetType: .proof, hopCount: 1),
+            destination: linkId, context: 0xFF, data: sliced)
+        await transport.receive(packet: packet, from: "interface-b")
+
+        let sent = await interfaceA.drainSentPackets()
+        XCTAssertEqual(sent.count, 1)
+        let validated = await transport.linkTable[linkId]?.validated
+        XCTAssertEqual(validated, true)
     }
 
     func testLinkDataForwardedBidirectionally() async throws {
@@ -759,19 +786,5 @@ final class TransportForwardingTests: XCTestCase {
         let packetHash = dataPacket.getFullHash()
         let accepted = await hashlist.shouldAccept(packetHash)
         XCTAssertTrue(accepted, "Hash should have been removed from hashlist after rejection (E17)")
-    }
-
-    // MARK: - E5: Announce Queue Test
-
-    func testAnnounceQueueDrainsWhenBandwidthAvailable() async throws {
-        // This test verifies the announce queue exists and is initialized
-        let pathTable = PathTable()
-        let transport = ReticulumTransport(pathTable: pathTable)
-        let interface = MockInterface(id: "test-if")
-        try await transport.addInterface(interface)
-
-        // Just verify transport can be created with queue system in place
-        // Full integration test would require bitrate-limited interface
-        XCTAssertTrue(true, "Announce queue system initialized without errors")
     }
 }

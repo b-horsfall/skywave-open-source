@@ -23,13 +23,13 @@ public enum LXMFError: Error, Sendable {
     /// sender learned nothing. Carries the cost, because "the node is asking
     /// for something impossible" and "we were cancelled mid-proof" are very
     /// different problems and the number tells them apart.
-    case stampGenerationFailed(cost: Int)
+    case stampGenerationFailed(cost: Double)
 
     /// The announced cost is more proof of work than this device will do for
     /// one message without being asked (`LXStamper.MAX_UNATTENDED_COST`).
     /// `mailbox` is true when the cost is the propagation node's rather than
     /// the recipient's.
-    case stampCostTooHigh(cost: Int, mailbox: Bool)
+    case stampCostTooHigh(cost: Double, mailbox: Bool)
     /// Failed to unpack LXMF message from wire format
     case unpackFailed(String)
 
@@ -96,6 +96,11 @@ public enum LXMFError: Error, Sendable {
 }
 
 extension LXMFError: LocalizedError {
+    /// "16" for a whole cost, "8.5" for a fractional one.
+    static func costText(_ cost: Double) -> String {
+        cost == cost.rounded() && abs(cost) < 1e15 ? String(Int(cost)) : String(cost)
+    }
+
     public var errorDescription: String? {
         switch self {
         case .unpackFailed(let detail):
@@ -109,11 +114,11 @@ extension LXMFError: LocalizedError {
         case .stampValidationFailed:
             return "Proof-of-work stamp validation failed"
         case .stampGenerationFailed(let cost):
-            return "Could not produce proof of work at the cost this peer asks for (\(cost))"
+            return "Could not produce proof of work at the cost this peer asks for (\(Self.costText(cost)))"
         case .stampCostTooHigh(let cost, let mailbox):
             return mailbox
-                ? "Your mailbox asks for more work than Skywave will do for one message (cost \(cost)). Choose another mailbox under Mail Sync."
-                : "This person's inbox asks for more work than Skywave will do for one message (cost \(cost))."
+                ? "Your mailbox asks for more work than Hail will do for one message (cost \(Self.costText(cost))). Choose another mailbox under Mail Sync."
+                : "This person's inbox asks for more work than Hail will do for one message (cost \(Self.costText(cost)))."
         case .noPath:
             return "No path available to destination"
         case .linkFailed(let detail):

@@ -318,6 +318,12 @@ extension Link {
     ///     response is keyed by.
     ///   - plaintext: the decrypted `[requested_at, path_hash, data]`.
     func handleIncomingRequest(requestID: Data, plaintext: Data) async {
+        // Packets are not handled in arrival order here, so a request sent
+        // straight after the LRRTT can be looked at first. Wait for it rather
+        // than drop the request, which the requester would never learn of.
+        for _ in 0..<40 where state == .handshake {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
         guard state.isEstablished else { return }
 
         // A response that does not fit a packet is a Resource, held until it

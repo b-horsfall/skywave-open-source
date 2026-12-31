@@ -12,7 +12,9 @@ let package = Package(
     name: "ReticulumSwift",
     platforms: [
         .macOS(.v13),
-        .iOS(.v16)
+        .iOS(.v16),
+        .tvOS(.v16),
+        .visionOS(.v1)
     ],
     products: [
         .library(

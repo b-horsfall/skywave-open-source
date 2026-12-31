@@ -29,6 +29,9 @@ public struct BLEConnectionInfo: Identifiable, Sendable {
     /// Latest RSSI reading (dBm). 0 if unavailable.
     public let rssi: Int?
 
+    /// When `rssi` was measured; nil when it never was.
+    public let rssiAt: Date?
+
     /// Negotiated MTU in bytes
     public let mtu: Int
 

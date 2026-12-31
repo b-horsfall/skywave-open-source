@@ -11,7 +11,6 @@
 //  Unit tests for KISSFramedTransport command routing.
 //
 
-#if canImport(CoreBluetooth)
 import XCTest
 @testable import ReticulumSwift
 
@@ -178,6 +177,76 @@ final class KISSFramedTransportTests: XCTestCase {
 
         XCTAssertEqual(receivedData, Data([0x01, 0x02, 0x03]))
     }
-}
 
-#endif // canImport(CoreBluetooth)
+    // MARK: - Noise (#296)
+
+    private func collecting(_ mock: MockTransport) -> (KISSFramedTransport, () -> [Data]) {
+        let kiss = KISSFramedTransport(transport: mock)
+        var received: [Data] = []
+        kiss.onDataReceived = { received.append($0) }
+        return (kiss, { received })
+    }
+
+    func testAFrameThatNeverEndsDoesNotGrowTheBuffer() {
+        let mock = MockTransport()
+        let (kiss, received) = collecting(mock)
+
+        mock.simulateReceive(Data([KISS.FEND, KISS.CMD_DATA]))
+        for _ in 0..<1000 {
+            mock.simulateReceive(Data(repeating: 0x55, count: 100))
+            XCTAssertLessThanOrEqual(kiss.bufferedByteCount, KISSFramedTransport.maxBufferedBytes)
+        }
+
+        // The very next frame gets through: its FEND ends the noise.
+        mock.simulateReceive(KISS.frame(Data([1, 2, 3]), command: KISS.CMD_DATA))
+        XCTAssertEqual(received(), [Data([1, 2, 3])])
+    }
+
+    func testNoiseWithoutAFrameStartIsNotKept() {
+        let mock = MockTransport()
+        let (kiss, received) = collecting(mock)
+
+        mock.simulateReceive(Data(repeating: 0x55, count: 500))
+        XCTAssertEqual(kiss.bufferedByteCount, 0)
+
+        mock.simulateReceive(KISS.frame(Data([1, 2, 3]), command: KISS.CMD_DATA))
+        XCTAssertEqual(received(), [Data([1, 2, 3])])
+    }
+
+    func testAStrayFENDDoesNotLoseTheFramesAfterIt() {
+        let mock = MockTransport()
+        let (kiss, received) = collecting(mock)
+
+        mock.simulateReceive(Data([KISS.FEND]))
+        let packets = (0..<5).map { Data([$0, 0xAA]) }
+        for packet in packets { mock.simulateReceive(KISS.frame(packet, command: KISS.CMD_DATA)) }
+
+        XCTAssertEqual(received(), packets)
+        withExtendedLifetime(kiss) {}
+    }
+
+    func testFramesMayShareAFEND() {
+        let mock = MockTransport()
+        let (kiss, received) = collecting(mock)
+
+        mock.simulateReceive(Data([KISS.FEND, KISS.CMD_DATA, 1, KISS.FEND, KISS.CMD_DATA, 2, KISS.FEND]))
+
+        XCTAssertEqual(received(), [Data([1]), Data([2])])
+        withExtendedLifetime(kiss) {}
+    }
+
+    /// Every byte of the largest packet needing an escape still fits.
+    func testTheLargestPacketFitsWhenItArrivesInPieces() {
+        let mock = MockTransport()
+        let (kiss, received) = collecting(mock)
+
+        let packet = Data(repeating: KISS.FEND, count: 1024)
+        let framed = KISS.frame(packet, command: KISS.CMD_DATA)
+        for start in stride(from: 0, to: framed.count, by: 20) {
+            mock.simulateReceive(Data(framed[start..<min(start + 20, framed.count)]))
+        }
+
+        XCTAssertEqual(received(), [packet])
+        withExtendedLifetime(kiss) {}
+    }
+}

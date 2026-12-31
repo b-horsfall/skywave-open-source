@@ -117,6 +117,18 @@ public actor TCPInterface: @preconcurrency NetworkInterface {
     /// Total bytes received through this interface
     public private(set) var bytesReceived: UInt64 = 0
 
+    /// How many connections this interface has made. A server forgets a client
+    /// when its connection dies, so a new number means it has to be told again.
+    public private(set) var connectionCount = 0
+
+    /// Whether the server turned a connection away between the last connection
+    /// and this one. It was down then, so it may have forgotten its clients.
+    public private(set) var serverWasDown = false
+    private var refusedSinceConnection = false
+
+    /// Bytes to put on every new connection ahead of anything else.
+    private var connectionPreamble: (@Sendable () async -> Data?)?
+
     /// Description of the last connection error (for UI display).
     public private(set) var lastErrorDescription: String?
 
@@ -158,7 +170,9 @@ public actor TCPInterface: @preconcurrency NetworkInterface {
         self.id = config.id
         self.config = config
         self.mode = config.mode
-        self.backoff = ExponentialBackoff()
+        // Doubling all the way left a phone waiting over two minutes for a
+        // server that had been down for two.
+        self.backoff = ExponentialBackoff(doublingLimit: 16)
     }
 
     // MARK: - Connection Methods
@@ -233,6 +247,15 @@ public actor TCPInterface: @preconcurrency NetworkInterface {
                 }
             }
         }
+    }
+
+    /// Send something first on every connection, before the interface reports
+    /// `.connected` and anyone else can send on it.
+    ///
+    /// Tunnel synthesis needs this: a node files an announce under a tunnel
+    /// only if the tunnel was named before the announce arrived.
+    public func setConnectionPreamble(_ make: (@Sendable () async -> Data?)?) {
+        connectionPreamble = make
     }
 
     // MARK: - Tunnel Mode
@@ -368,7 +391,18 @@ public actor TCPInterface: @preconcurrency NetworkInterface {
             // usable link — see `stabilityTask`. `reconnectAttempt` is left
             // exactly where it is until `markConnectionStable()` confirms
             // this one actually held.
+            let connected = transport
+            if let preamble = await connectionPreamble?() {
+                // The connection can drop or be replaced while the preamble is
+                // made. Whoever replaced it reports its own `.connected`.
+                guard let connected, transport === connected,
+                      connected.state == .connected else { return }
+                connected.send(preamble) { _ in }
+            }
             lastErrorDescription = nil
+            connectionCount += 1
+            serverWasDown = refusedSinceConnection
+            refusedSinceConnection = false
             await transitionState(to: .connected)
             stabilityTask?.cancel()
             stabilityTask = Task { [weak self] in
@@ -380,6 +414,7 @@ public actor TCPInterface: @preconcurrency NetworkInterface {
         case .failed(let error):
             // Capture error description for UI display
             lastErrorDescription = error.localizedDescription
+            if case TransportError.connectionRefused = error { refusedSinceConnection = true }
             // Connection failed - notify delegate and start reconnection
             notifyError(error)
             await startReconnectLoop()
@@ -388,8 +423,8 @@ public actor TCPInterface: @preconcurrency NetworkInterface {
 
     /// Handle received data from transport.
     private func handleDataReceived(_ data: Data) {
-        let hexDump = data.prefix(20).map { String(format: "%02x", $0) }.joined()
-        logger.debug("handleDataReceived: \(data.count, privacy: .public) bytes: \(hexDump, privacy: .public)")
+        // The hex is made inside the log call, which skips it when the line isn't kept.
+        logger.debug("handleDataReceived: \(data.count, privacy: .public) bytes: \(data.prefix(20).map { String(format: "%02x", $0) }.joined(), privacy: .public)")
 
         bytesReceived += UInt64(data.count)
         notifyPacketReceived(data)

@@ -117,7 +117,19 @@ final class TicketTests: XCTestCase {
 
         var forged = message(from: sender, to: recipient, "not paid")
         _ = try forged.pack()
-        forged.stamp = Data(repeating: 0xFF, count: LXStamper.STAMP_SIZE)
+        // A fixed stamp is not forged for every message: at cost 4 any stamp
+        // meets the cost about 1 time in 16 per workblock, and the router
+        // checks two (#185). So take the first candidate the router's own
+        // check refuses for this message's hash, and only then send it.
+        let forgedHash = forged.hash
+        let candidates = (0...UInt8.max).lazy.map { last -> Data in
+            var stamp = Data(repeating: 0xFF, count: LXStamper.STAMP_SIZE)
+            stamp[stamp.count - 1] = last
+            return stamp
+        }
+        forged.stamp = try XCTUnwrap(candidates.first { candidate in
+            !LXStamper.receivedStampValid(stamp: candidate, cost: 4, material: forgedHash)
+        }, "256 candidates all meeting cost 4 would be a 1 in 2^768 event")
         forged.packed = nil
         let refused = await recipient.router.lxmfDelivery(try forged.pack(), method: .direct)
         XCTAssertFalse(refused)

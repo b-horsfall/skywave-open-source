@@ -20,6 +20,7 @@
 //
 
 import Foundation
+import CryptoKit
 import OSLog
 import Security
 
@@ -44,6 +45,10 @@ public protocol NetworkInterface: AnyObject, Sendable {
     /// Hardware MTU for this interface (default 500).
     /// Used during link MTU discovery to negotiate larger payloads.
     var hwMtu: Int { get }
+
+    /// A radio-rate bearer (LoRa, packet radio, serial TNC) where every byte is airtime. RNS 1.6
+    /// stamps on path requests are skipped here until receivers enforce them (1.6.2).
+    var isLowBandwidth: Bool { get }
 
     /// Radio signal strength (dBm) for the most recent reception, or nil on a
     /// bearer that has none. Defaulted in the extension below.
@@ -95,6 +100,7 @@ public protocol NetworkInterface: AnyObject, Sendable {
 /// Default hwMtu for interfaces that don't override it.
 extension NetworkInterface {
     public var hwMtu: Int { 500 }
+    public var isLowBandwidth: Bool { false }
 
     /// E16: Radio signal strength (RSSI) for the most recent reception.
     /// Override in radio interfaces (e.g., RNodeInterface). Default: nil (not a radio).
@@ -148,6 +154,7 @@ struct AnnounceQueueEntry {
     let hops: UInt8             // Hop count at time of queuing
     let emitted: UInt64         // Emission timestamp from random blob bytes[5:10]
     let encoded: Data           // Full encoded packet bytes
+    let isOwn: Bool             // Announced by this device, not relayed for another
 
     /// Extract emission timestamp from an announce packet's data payload.
     /// Python: Transport.announce_emitted(packet) reads random_blob at
@@ -209,6 +216,9 @@ public actor ReticulumTransport {
     /// Task handle for periodic announce retransmission
     private var retransmissionTask: Task<Void, Never>?
 
+    /// Task handle for the upkeep a node that doesn't relay still needs.
+    private var housekeepingTask: Task<Void, Never>?
+
     /// Registered interfaces by ID
     private var interfaces: [String: any NetworkInterface] = [:]
 
@@ -250,6 +260,9 @@ public actor ReticulumTransport {
     /// Registered local destinations by hash
     private var destinations: [Data: Destination] = [:]
 
+    /// Destinations whose owner sends the proofs. See `setOwnerSendsProofs(for:)`.
+    private var ownerProvenDestinations: Set<Data> = []
+
     /// Logger for transport events
     private let logger: Logger
 
@@ -270,13 +283,18 @@ public actor ReticulumTransport {
     /// Pending packet proof callbacks (key = full 32-byte packet hash).
     /// When a link DATA packet proof arrives, the continuation is resumed with `true`.
     /// On timeout, resumed with `false`.
-    private var pendingPacketProofs: [Data: CheckedContinuation<Bool, Never>] = [:]
+    /// A list, because one packet can be waited for from more than one place;
+    /// each wait has its own timeout, found again by its id.
+    /// `expected` is what a proof is checked against before it counts.
+    private var pendingPacketProofs: [Data: [(id: UUID, expected: ExpectedProof, continuation: CheckedContinuation<Bool, Never>)]] = [:]
 
     /// Proof callbacks for sent packets (key = truncated packet hash, 16 bytes).
-    /// When a PROOF arrives matching a registered hash, the callback is invoked
-    /// to notify the sender (e.g., LXMF delivery proof → message state = delivered).
+    /// When a PROOF arrives for a registered hash and its signature is the
+    /// receiver's, the callback is invoked to notify the sender (e.g., LXMF
+    /// delivery proof → message state = delivered). Any other proof leaves the
+    /// entry waiting, as in Python's `PacketReceipt.validate_proof`.
     /// Entries expire after 5 minutes.
-    private var pendingProofCallbacks: [Data: (callback: @Sendable () async -> Void, registeredAt: Date)] = [:]
+    private var pendingProofCallbacks: [Data: (expected: ExpectedProof, callback: @Sendable () async -> Void, registeredAt: Date)] = [:]
 
     // MARK: - Path Request Properties
 
@@ -298,6 +316,14 @@ public actor ReticulumTransport {
 
     /// C14: Per-interface earliest time the next announce can be sent (bandwidth cap)
     private var announceAllowedAt: [String: Date] = [:]
+
+    /// The interfaces whose announce cap is holding announces right now, and
+    /// when each is released. Read-only, for a screen that has to say how long
+    /// an announce will wait (Hail's radio pairing check counts it down rather
+    /// than guessing). Past release times are left out.
+    public func announceHolds(now: Date = Date()) -> [String: Date] {
+        announceAllowedAt.filter { $0.value > now }
+    }
 
     /// C16: Held announces — announces deferred for path request responses (stub)
     /// Key = destination hash, Value = announce packet held until next retransmission cycle.
@@ -322,6 +348,13 @@ public actor ReticulumTransport {
     /// more than a mesh anybody is standing in the middle of.
     private static let maxQueuedAnnouncesPerInterface = 256
 
+    /// Wakes when the next held announce may go out. Without it, only a
+    /// relaying device, which has a loop running, would ever send one.
+    private var announceQueueWake: Task<Void, Never>?
+
+    /// What nodes still accept of our own announces, by interface and address.
+    private var announceAllowances: [String: [Data: AnnounceAllowance]] = [:]
+
     /// Hold an announce for an interface that cannot carry it right now.
     ///
     /// Dedupes by destination and keeps the higher emission timestamp, which is
@@ -333,12 +366,13 @@ public actor ReticulumTransport {
     /// drain skips an interface that is not connected — so a queue belonging to
     /// something that has been down all day is never otherwise swept.
     private func enqueueAnnounce(destination: Data, hops: UInt8, emitted: UInt64,
-                                 encoded: Data, on id: String, now: Date = Date()) {
+                                 encoded: Data, isOwn: Bool, on id: String, now: Date = Date()) {
         var queue = announceQueues[id] ?? []
         queue.removeAll { now.timeIntervalSince($0.time) > TransportConstants.QUEUED_ANNOUNCE_LIFE }
 
         let entry = AnnounceQueueEntry(destination: destination, time: now,
-                                       hops: hops, emitted: emitted, encoded: encoded)
+                                       hops: hops, emitted: emitted, encoded: encoded,
+                                       isOwn: isOwn)
 
         if let existing = queue.firstIndex(where: { $0.destination == destination }) {
             // Python: only replace if this announce is the newer one.
@@ -352,13 +386,57 @@ public actor ReticulumTransport {
             // announced is the one somebody is most likely to be waiting for,
             // and the oldest entry is the one closest to expiring anyway.
             if queue.count >= Self.maxQueuedAnnouncesPerInterface,
-               let oldest = queue.indices.min(by: { queue[$0].time < queue[$1].time }) {
+               let oldest = queue.indices.filter({ !queue[$0].isOwn })
+                   .min(by: { queue[$0].time < queue[$1].time }) {
                 queue.remove(at: oldest)
             }
             queue.append(entry)
         }
 
         announceQueues[id] = queue
+        scheduleAnnounceQueueWake()
+    }
+
+    /// When this entry may go out on this interface, its place in the queue aside.
+    private func releaseTime(of entry: AnnounceQueueEntry, on id: String) -> Date {
+        let capSpentUntil = announceAllowedAt[id] ?? .distantPast
+        guard entry.isOwn, let allowance = announceAllowances[id]?[entry.destination] else { return capSpentUntil }
+        return max(capSpentUntil, allowance.heldAnnounceMayGoAt)
+    }
+
+    /// Sleep until the first held announce may go out, then send what is due.
+    ///
+    /// Only connected interfaces count. One that is down has nothing to wake
+    /// for: our own announces aren't kept for it, and relayed ones are sent by
+    /// the retransmission loop once it is back.
+    private func scheduleAnnounceQueueWake() {
+        announceQueueWake?.cancel()
+        announceQueueWake = nil
+        let due = announceQueues.compactMap { id, queue -> Date? in
+            guard interfaces[id]?.state == .connected, interfaceTransmitsDirectly(id) else { return nil }
+            return queue.map { releaseTime(of: $0, on: id) }.min()
+        }.min()
+        guard let due else { return }
+        let delay = max(0.01, due.timeIntervalSinceNow)
+        announceQueueWake = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            await self?.announceQueueWoke()
+        }
+    }
+
+    /// Lets go of the wake first: queueing another announce while this one is
+    /// being sent replaces the wake, and must not cancel the send.
+    private func announceQueueWoke() async {
+        announceQueueWake = nil
+        await drainAnnounceQueues()
+    }
+
+    /// One of our own announces went out on an interface: count it against what
+    /// nodes accept, and drop a held one it replaces.
+    private func ownAnnounceSent(_ destination: Data, emitted: UInt64, on id: String, at now: Date) {
+        announceAllowances[id, default: [:]][destination, default: AnnounceAllowance()].recordSent(at: now)
+        announceQueues[id]?.removeAll { $0.isOwn && $0.destination == destination && $0.emitted <= emitted }
+        if announceQueues[id]?.isEmpty == true { announceQueues[id] = nil }
     }
 
     /// E11: Per-interface announce ingress timestamps for storm detection
@@ -368,18 +446,13 @@ public actor ReticulumTransport {
     /// E12: Pending local path requests (dest hash → receiving interface ID)
     private var pendingLocalPathRequests: [Data: String] = [:]
 
-    /// E13: Receipt-based proof validation
-    private var receipts: [(hash: Data, callback: @Sendable () async -> Void, timeout: Date)] = []
-    private let maxReceipts = 1024
-
-    /// Receipts whose owner checks the proof before it counts.
+    /// E13: Receipts whose owner checks the proof before it counts.
     ///
     /// Python's `PacketReceipt.validate_proof` verifies the signature and
     /// keeps the proof packet (`receipt.proof_packet`), which is how `rnprobe`
-    /// reads the signal the reply arrived with. The receipts above do
-    /// neither: any packet addressed to the hash concludes them. Keyed by
-    /// truncated packet hash; a proof that fails validation leaves the
-    /// receipt waiting for a real one.
+    /// reads the signal the reply arrived with. Keyed by truncated packet
+    /// hash; a proof that fails validation leaves the receipt waiting for a
+    /// real one.
     private var validatedReceipts: [Data: (validate: @Sendable (Packet) async -> Bool, timeout: Date)] = [:]
 
     /// E16: Radio stats caching
@@ -492,6 +565,8 @@ public actor ReticulumTransport {
     /// necessarily reaches `.connected`. App-side this is the right hook for
     /// "fire an announce when a new peer joins" so the new peer learns us
     /// even if their TCP/UDP child handshake races our state-change observer.
+    /// Also fires for a Bluetooth peer that names itself again on a link that
+    /// stayed up: its app restarted, and it has to learn us once more.
     private var onInterfacePeerSpawned: (@Sendable (String) async -> Void)?
 
     /// Called when any registered interface (or peer-child interface)
@@ -601,6 +676,8 @@ public actor ReticulumTransport {
 
         // Store the interface
         interfaces[id] = interface
+        startHousekeeping()
+        pathTable.directLinks.added(interface)
 
         // E8: Cache IFAC Ed25519 signing seed if interface has IFAC configured
         // Python: ifac_identity = Identity.from_bytes(ifac_key) → signing key = bytes[32:64]
@@ -629,13 +706,28 @@ public actor ReticulumTransport {
     ///
     /// - Parameter id: Interface ID to remove
     public func removeInterface(id: String) async {
-        guard let interface = interfaces[id] else {
+        await removeInterface(id: id, only: nil)
+    }
+
+    /// Remove `id` only if it is still `instance`. A peer that drops and
+    /// reconnects reuses its id, and the add and remove run as separate tasks
+    /// in either order; without this check a late remove of the old child
+    /// deletes the new one, leaving a link that reports up and carries nothing
+    /// (Night and iPad mini, 5 Dec 2026).
+    public func removeInterface(id: String, only instance: (any NetworkInterface)?) async {
+        guard let interface = interfaces[id],
+              instance.map({ ($0 as AnyObject) === (interface as AnyObject) }) ?? true else {
             logger.warning("Attempted to remove non-existent interface: \(id, privacy: .public)")
             return
         }
 
         logger.info("Removing interface: \(id, privacy: .public)")
+        pathTable.directLinks.removed(id)
         await interface.disconnect()
+        // Another may have been added under this id during the await. Deleting
+        // that one would leave it running with nobody able to stop it (#239).
+        guard let current = interfaces[id],
+              (current as AnyObject) === (interface as AnyObject) else { return }
         interfaces.removeValue(forKey: id)
         delegateWrappers.removeValue(forKey: id)
         ifacSigningSeeds.removeValue(forKey: id)
@@ -645,6 +737,7 @@ public actor ReticulumTransport {
         // that is a leak measured in peers seen, not in peers connected.
         announceQueues.removeValue(forKey: id)
         announceAllowedAt.removeValue(forKey: id)
+        announceAllowances.removeValue(forKey: id)
         nonTransmittingInterfaces.remove(id)
     }
 
@@ -663,6 +756,7 @@ public actor ReticulumTransport {
 
         // Register parent for state tracking
         interfaces[parentId] = autoInterface
+        startHousekeeping()
         // …but not as somewhere to send. Its children do the transmitting, and
         // `AutoInterface.send` loops over those same children — so a broadcast
         // that included the parent would reach every peer on the local network
@@ -709,6 +803,7 @@ public actor ReticulumTransport {
 
         // Register parent for state tracking
         interfaces[parentId] = bleInterface
+        startHousekeeping()
         // …but not as somewhere to send. Its children do the transmitting;
         // `BLEInterface.send` is empty, so a broadcast that included the parent
         // would be counted as forwarded and never leave the device.
@@ -731,6 +826,12 @@ public actor ReticulumTransport {
                 Task {
                     await self.removeInterface(id: peerId)
                 }
+            },
+            // A peer whose app restarted holds none of our announces, though
+            // the link never went down here.
+            onPeerReturned: { [weak self] peerId in
+                guard let self = self else { return }
+                Task { await self.onInterfacePeerSpawned?(peerId) }
             }
         )
 
@@ -749,8 +850,15 @@ public actor ReticulumTransport {
         let parentId = mpcInterface.id
         logger.info("Adding MPCInterface: \(parentId, privacy: .public)")
 
+        // Two attaches can overlap (a restore at launch and the Nearby switch).
+        // Close the earlier one: replaced without that, it runs on unseen.
+        while let earlier = interfaces[parentId] {
+            await removeInterface(id: parentId, only: earlier)
+        }
+
         // Register parent for state tracking
         interfaces[parentId] = mpcInterface
+        startHousekeeping()
         // …but not as somewhere to send. Its children do the transmitting, and
         // `MPCInterface.send` broadcasts to the whole session — so a broadcast
         // that included the parent would reach every peer twice.
@@ -765,13 +873,19 @@ public actor ReticulumTransport {
                 guard let self = self else { return }
                 Task {
                     try? await self.addInterface(peer)
+                    // The add and the remove are separate tasks. A peer that
+                    // was removed first is disconnected by now; don't keep it.
+                    guard await peer.state == .connected else {
+                        await self.removeInterface(id: peer.id, only: peer)
+                        return
+                    }
                     await self.onInterfacePeerSpawned?(peer.id)
                 }
             },
-            onPeerRemoved: { [weak self] peerId in
+            onPeerRemoved: { [weak self] peer in
                 guard let self = self else { return }
                 Task {
-                    await self.removeInterface(id: peerId)
+                    await self.removeInterface(id: peer.id, only: peer)
                 }
             }
         )
@@ -948,6 +1062,27 @@ public actor ReticulumTransport {
         destinationLinkCallbacks.keys.map { $0.map { String(format: "%02x", $0) }.joined() }
     }
 
+    /// Local destinations that must not answer a path request. Hail patch,
+    /// for linked devices: several devices hold one identity, and only the one
+    /// that announces it may give out a route to it.
+    private var silentDestinations: Set<Data> = []
+
+    /// Stop, or start again, answering path requests for a local destination.
+    /// Packets for it are still received.
+    public func setSilent(_ silent: Bool, destination hash: Data) {
+        if silent { silentDestinations.insert(hash) } else { silentDestinations.remove(hash) }
+    }
+
+    /// Leave confirming packets to the owner of a destination.
+    ///
+    /// `handleRegularData` proves every SINGLE packet it hands over, as soon as
+    /// it has handed it over. An owner that can fail to keep what it was given
+    /// says so here and sends the proof itself, once it has it. Set before the
+    /// destination is registered, so no packet is proven in between.
+    public func setOwnerSendsProofs(for destinationHash: Data) {
+        ownerProvenDestinations.insert(destinationHash)
+    }
+
     public func registerDestination(_ destination: Destination) {
         let hash = destination.hash
         destinations[hash] = destination
@@ -991,9 +1126,14 @@ public actor ReticulumTransport {
     ///
     /// - Parameter hash: 16-byte destination hash
     public func unregisterDestination(hash: Data) {
+        ownerProvenDestinations.remove(hash)
         if destinations.removeValue(forKey: hash) != nil {
             let hexPrefix = hash.prefix(4).map { String(format: "%02x", $0) }.joined()
             logger.info("Unregistered destination: \(hexPrefix, privacy: .public)...")
+        }
+        // An address that is gone must not be announced later.
+        for id in announceQueues.keys {
+            announceQueues[id]?.removeAll { $0.isOwn && $0.destination == hash }
         }
     }
 
@@ -1039,6 +1179,16 @@ public actor ReticulumTransport {
     ///   - identity: Local identity for authentication
     /// - Returns: The created Link actor
     /// - Throws: TransportError if destination has no known path
+    /// The link request cost `destination` announced (RNS 1.6), read back from the announce
+    /// payload cached with its path, so it survives a relaunch with the path table.
+    func announcedLinkCost(for destinationHash: Data) async -> Double? {
+        guard let entry = await pathTable.lookup(destinationHash: destinationHash),
+              let raw = entry.announceData,
+              let parsed = try? AnnounceValidator.parse(data: raw, destinationHash: destinationHash,
+                                                        hasRatchet: entry.ratchet != nil) else { return nil }
+        return parsed.announcedLinkCost
+    }
+
     public func initiateLink(to destination: Destination, identity: Identity) async throws -> Link {
         // Check we have a path to the destination
         guard await pathTable.hasPath(for: destination.hash) else {
@@ -1061,7 +1211,24 @@ public actor ReticulumTransport {
         }
 
         // Create link with interface HW_MTU for MTU negotiation
-        let link = Link(destination: destination, identity: identity, hwMtu: hwMtu)
+        // RNS 1.6: a destination that announced a link request cost wants a stamped key.
+        // Material is `destination_hash | ephemeral signing public key` (Link.py `__initiate`).
+        var stamped: (encryption: Curve25519.KeyAgreement.PrivateKey, signing: Curve25519.Signing.PrivateKey)?
+        if Stamps.stampLinkRequests, let cost = await announcedLinkCost(for: destination.hash), cost > 0 {
+            let signing = Curve25519.Signing.PrivateKey()
+            let material = destination.hash + signing.publicKey.rawRepresentation
+            let deadline = Date().addingTimeInterval(Stamps.linkStampTimeout)
+            let capped = min(cost, Stamps.linkCostCap)
+            let key = await Task.detached(priority: .userInitiated) {
+                Stamps.generateStampedKey(material: material, cost: capped, shouldStop: { Date() > deadline || Task.isCancelled })
+            }.value
+            guard let key, let enc = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: key.privateKey) else {
+                logger.notice("Stamp generation for link request to \(destHex, privacy: .public) timed out or failed")
+                throw TransportError.stampGenerationFailed(destinationHash: destination.hash)
+            }
+            stamped = (enc, signing)
+        }
+        let link = Link(destination: destination, identity: identity, hwMtu: hwMtu, stampedKeys: stamped)
 
         // Set send callback - routes via attached interface when known
         // The Link builds complete packets (with header, context, etc.)
@@ -1113,14 +1280,27 @@ public actor ReticulumTransport {
         let linkId = actualLinkId
         let actualFullHex = actualLinkId.map { String(format: "%02x", $0) }.joined()
         logger.debug("Registering pending link: linkId=\(actualHex) (full: \(actualFullHex)), pendingLinks before: \(self.pendingLinks.count)")
+        await link.setRequestInterface(pathTable.lookup(destinationHash: destination.hash)?.interfaceId)
         pendingLinks[linkId] = link
         let afterKeys = pendingLinks.keys.map { $0.map { String(format: "%02x", $0) }.joined() }
         logger.debug("pendingLinks after: \(self.pendingLinks.count), keys=\(afterKeys)")
 
+        // A backstop, well past what any caller waits: nothing else ends a link
+        // whose proof never comes, or whose caller went away.
+        let hops = await pathTable.lookup(destinationHash: destination.hash)?.hopCount ?? 1
+        await link.startEstablishmentTimeout(LinkConstants.establishmentTimeout(hops: Int(hops)))
         await link.markRequestSent()
         let linkState = await link.state
         logger.debug("Link marked as sent, state=\(String(describing: linkState)). Sending LINKREQUEST packet...")
-        try await send(packet: packet)
+        await logRoute(of: "link request", to: destination.hash)
+        do {
+            try await send(packet: packet)
+        } catch {
+            // Nobody gets this link back, so nobody else would clear it away.
+            pendingLinks.removeValue(forKey: linkId)
+            await link.close(reason: .transportError)
+            throw error
+        }
         logger.info("LINKREQUEST sent successfully, waiting for PROOF")
 
         return link
@@ -1158,6 +1338,18 @@ public actor ReticulumTransport {
     public var activeLinkCount: Int {
         activeLinks.count
     }
+
+    /// The active links, as references, for a read-only look at each one's
+    /// own figures (round trip, MTU). Synchronous on purpose: it copies the
+    /// table in one step with no suspension point, so it can't block the
+    /// transport or let its work interleave or reorder. Each link's figures
+    /// are then read on that link, outside the transport.
+    public func activeLinksSnapshot() -> [Link] {
+        Array(activeLinks.values)
+    }
+
+    /// Test seam: the links still waiting for a proof.
+    var pendingLinksForTesting: [Link] { Array(pendingLinks.values) }
 
     /// Number of pending links.
     public var pendingLinkCount: Int {
@@ -1198,42 +1390,50 @@ public actor ReticulumTransport {
     /// Used by propagation send to confirm the propagation node accepted the message.
     ///
     /// - Parameters:
-    ///   - packetHash: Full 32-byte SHA256 hash of the sent packet
+    ///   - expected: The sent packet's hash, and the key its proof must be signed with
     ///   - timeout: Maximum time to wait for proof (seconds)
-    /// - Returns: `true` if proof received, `false` on timeout
-    public func waitForPacketProof(packetHash: Data, timeout: TimeInterval = 15) async -> Bool {
+    /// - Returns: `true` if a valid proof was received, `false` on timeout
+    public func waitForPacketProof(_ expected: ExpectedProof, timeout: TimeInterval = 15) async -> Bool {
+        let packetHash = expected.packetHash
         return await withCheckedContinuation { continuation in
-            pendingPacketProofs[packetHash] = continuation
+            let id = UUID()
+            pendingPacketProofs[packetHash, default: []].append((id: id, expected: expected, continuation: continuation))
 
             // Start timeout task
             Task { [weak self] in
                 try? await Task.sleep(for: .seconds(timeout))
                 guard let self = self else { return }
-                if let cont = await self.removePacketProof(for: packetHash) {
+                if let cont = await self.removePacketProof(for: packetHash, id: id) {
                     cont.resume(returning: false)
                 }
             }
         }
     }
 
-    /// Remove and return a pending packet proof continuation (actor-isolated helper).
-    private func removePacketProof(for hash: Data) -> CheckedContinuation<Bool, Never>? {
-        return pendingPacketProofs.removeValue(forKey: hash)
+    /// Remove and return one wait for a packet's proof (actor-isolated helper).
+    private func removePacketProof(for hash: Data, id: UUID) -> CheckedContinuation<Bool, Never>? {
+        guard let index = pendingPacketProofs[hash]?.firstIndex(where: { $0.id == id }) else { return nil }
+        let waiter = pendingPacketProofs[hash]?.remove(at: index)
+        if pendingPacketProofs[hash]?.isEmpty == true { pendingPacketProofs.removeValue(forKey: hash) }
+        return waiter?.continuation
     }
 
     /// Register a callback to be invoked when a delivery proof arrives for a sent packet.
     ///
-    /// Used by LXMF to receive delivery confirmations for opportunistic messages.
-    /// The callback is invoked once when a matching proof arrives, then removed.
+    /// Used by LXMF to receive delivery confirmations for opportunistic and
+    /// direct messages. The callback is invoked once, when a proof signed with
+    /// the expected key arrives, then removed. A proof that doesn't verify is
+    /// ignored and the callback goes on waiting.
     /// Callbacks expire after 5 minutes if no proof arrives.
     ///
     /// - Parameters:
-    ///   - truncatedHash: Truncated packet hash (16 bytes) used as proof destination
+    ///   - expected: The sent packet's hash, and the key its proof must be signed with
     ///   - callback: Closure to invoke when proof arrives
-    public func registerProofCallback(truncatedHash: Data, callback: @Sendable @escaping () async -> Void) {
+    public func registerProofCallback(_ expected: ExpectedProof, callback: @Sendable @escaping () async -> Void) {
+        let truncatedHash = expected.truncatedHash
         let hex = truncatedHash.prefix(8).map { String(format: "%02x", $0) }.joined()
         logger.debug("Registered proof callback for \(hex), total=\(self.pendingProofCallbacks.count + 1)")
-        pendingProofCallbacks[truncatedHash] = (callback: callback, registeredAt: Date())
+        pendingProofCallbacks[truncatedHash] = (expected: expected, callback: callback, registeredAt: Date())
     }
 
     /// Remove a pending proof callback (e.g., on send failure).
@@ -1248,7 +1448,9 @@ public actor ReticulumTransport {
     /// - packet_hash (32 bytes): Full SHA256 hash of the original packet
     /// - signature (64 bytes): Link.sign(packet_hash) — validates delivery
     ///
-    /// We match the packet_hash against pending proof registrations.
+    /// We match the packet_hash against pending proof registrations, and the
+    /// signature against the key each was registered with. Only this explicit
+    /// form counts on a link (Python: `PacketReceipt.validate_link_proof`).
     ///
     /// - Parameters:
     ///   - packet: PROOF packet received
@@ -1258,8 +1460,8 @@ public actor ReticulumTransport {
         // elif packet_type == PROOF and destination.type == LINK: ciphertext = data)
         // proof_data = packet_hash(32) + link.sign(packet_hash)(64) = 96 bytes
         let proofData = packet.data
-        guard proofData.count >= 32 else {
-            logger.warning("Proof payload too short: \(proofData.count) bytes")
+        guard proofData.count == ExpectedProof.explicitLength else {
+            logger.warning("Link proof has the wrong length: \(proofData.count) bytes")
             return
         }
 
@@ -1268,9 +1470,17 @@ public actor ReticulumTransport {
         logger.debug("Received DATA proof, packetHash=\(proofHex)..., totalLen=\(proofData.count)")
 
         // Check against pending packet proofs (continuation-style API)
-        if let continuation = pendingPacketProofs.removeValue(forKey: proofHash) {
-            logger.info("Proof confirmed delivery for packetHash=\(proofHex)")
-            continuation.resume(returning: true)
+        if let waiters = pendingPacketProofs[proofHash] {
+            let left = waiters.filter { !$0.expected.isProven(by: proofData) }
+            pendingPacketProofs[proofHash] = left.isEmpty ? nil : left
+            if left.count < waiters.count {
+                logger.info("Proof confirmed delivery for packetHash=\(proofHex)")
+            } else {
+                logger.warning("Ignored a proof with a bad signature for packetHash=\(proofHex)")
+            }
+            for waiter in waiters where waiter.expected.isProven(by: proofData) {
+                waiter.continuation.resume(returning: true)
+            }
         } else {
             // Don't say "no match" here — the callback-style API
             // (`pendingProofCallbacks`, used by LXMF DIRECT) is
@@ -1292,9 +1502,14 @@ public actor ReticulumTransport {
         // check at the non-link proof path (callback + receipt are
         // both fired non-exclusively).
         let truncatedHash = Data(proofHash.prefix(TRUNCATED_HASH_LENGTH))
-        if let entry = pendingProofCallbacks.removeValue(forKey: truncatedHash) {
-            logger.info("Matched delivery proof callback (link) for \(proofHex), invoking callback")
-            Task { await entry.callback() }
+        if let entry = pendingProofCallbacks[truncatedHash] {
+            if entry.expected.isProven(by: proofData) {
+                pendingProofCallbacks.removeValue(forKey: truncatedHash)
+                logger.info("Matched delivery proof callback (link) for \(proofHex), invoking callback")
+                Task { await entry.callback() }
+            } else {
+                logger.warning("Ignored a proof with a bad signature for \(proofHex) (link)")
+            }
         }
 
         // Sweep expired callbacks here too. The non-link proof path
@@ -1321,13 +1536,17 @@ public actor ReticulumTransport {
     ///   - bytes: Encoded packet bytes to send
     ///   - interfaceId: Optional specific interface to send on (nil = all)
     /// - Throws: TransportError if send fails
-    private func sendRawBytes(_ bytes: Data, interfaceId: String? = nil) async throws {
-        let bytesHex = bytes.prefix(20).map { String(format: "%02x", $0) }.joined()
+    func sendRawBytes(_ bytes: Data, interfaceId: String? = nil) async throws {
+        let bytesHex = bytes.prefix(20).logHex
         logger.debug("sendRawBytes called with \(bytes.count) bytes: \(bytesHex)... interfaceId=\(interfaceId ?? "all")")
 
         // If a specific interface is requested, send only on that one
         if let targetId = interfaceId {
             guard let interface = interfaces[targetId], interface.state == .connected else {
+                // A packet sized for a fast interface doesn't fit the others, and
+                // the far end only takes a link's packets on the link's own
+                // interface. A window of file parts would bury a radio.
+                guard bytes.count <= MTU else { throw TransportError.interfaceNotFound(id: targetId) }
                 // Fall back to broadcast if the specified interface is unavailable
                 logger.warning("Specified interface \(targetId, privacy: .public) unavailable, falling back to broadcast")
                 try await sendRawBytes(bytes, interfaceId: nil)
@@ -1413,6 +1632,38 @@ public actor ReticulumTransport {
         try await send(packet: packet)
     }
 
+    // MARK: - Fastest Route
+
+    /// Our own link request, asking for the packet size of the interface it is
+    /// about to leave by.
+    ///
+    /// The size is settled once, for the life of the link. It used to be read
+    /// when the link was created, and the route can change before the request
+    /// leaves: while its stamp is worked out, or while it waits for a route
+    /// because the known one named an interface from an earlier run. Two phones
+    /// then sent 500-byte packets over an interface that takes 16 KB.
+    private func askingForRouteMtu(_ packet: Packet) async -> Packet {
+        guard packet.header.transportType == .broadcast,
+              let entry = await pathTable.lookup(destinationHash: packet.destination),
+              interfaces[entry.interfaceId] != nil else { return packet }
+        let mtu = await nextHopInterfaceHwMtu(for: packet.destination) ?? MTU
+        return Packet(header: packet.header, destination: packet.destination,
+                      transportAddress: packet.transportAddress, context: packet.context,
+                      data: IncomingLinkRequest.signaling(mtu, in: packet.data))
+    }
+
+    /// Whether the route to `destination` now runs over a connected interface,
+    /// and `link` uses one that the app ranks below it or that has been removed.
+    /// See `PathTable.setInterfacePriority`.
+    public func hasFasterRoute(to destination: Data, than link: Link) async -> Bool {
+        guard let attached = await link.attachedInterfaceId,
+              let entry = await pathTable.lookup(destinationHash: destination),
+              entry.interfaceId != attached,
+              interfaces[entry.interfaceId]?.state == .connected else { return false }
+        guard interfaces[attached] != nil else { return true }
+        return await pathTable.outranks(entry.interfaceId, attached)
+    }
+
     // MARK: - Outbound Packet Dispatch
 
     /// Send a packet through the transport.
@@ -1427,13 +1678,15 @@ public actor ReticulumTransport {
     ///
     /// - Parameter packet: Packet to send
     /// - Throws: TransportError if send fails
-    public func send(packet: Packet) async throws {
+    public func send(packet original: Packet) async throws {
+        let packet = original.header.packetType == .linkRequest ? await askingForRouteMtu(original) : original
+
         // Check if we have any interfaces
         guard !interfaces.isEmpty else {
             throw TransportError.noInterfacesAvailable
         }
 
-        let destHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let destHex = packet.destination.prefix(8).logHex
         logger.debug("Packet send: dest=\(destHex), packetType=\(String(describing: packet.header.packetType)), transportType=\(String(describing: packet.header.transportType))")
 
         // Determine dispatch strategy based on header type
@@ -1450,8 +1703,7 @@ public actor ReticulumTransport {
                 // This applies to LINKREQUEST and other packets going to remote destinations
                 let pathEntry = await pathTable.lookup(destinationHash: packet.destination)
                 if let entry = pathEntry {
-                    let nextHopStatus = entry.nextHop != nil ? entry.nextHop!.prefix(8).map { String(format: "%02x", $0) }.joined() : "nil"
-                    logger.debug("PathEntry found: hopCount=\(entry.hopCount), nextHop=\(nextHopStatus), interfaceId='\(entry.interfaceId)'")
+                    logger.debug("PathEntry found: hopCount=\(entry.hopCount), nextHop=\(entry.nextHop?.prefix(8).logHex.description ?? "nil"), interfaceId='\(entry.interfaceId)'")
                 } else {
                     logger.debug("PathEntry NOT found for dest=\(destHex)")
                 }
@@ -1496,12 +1748,12 @@ public actor ReticulumTransport {
                    let nextHop = entry.nextHop {
                     // Convert to HEADER_2 for routed delivery (multi-hop)
                     let routedPacket = convertToHeader2(packet: packet, nextHop: nextHop)
-                    let nextHopHex = nextHop.prefix(8).map { String(format: "%02x", $0) }.joined()
+                    let nextHopHex = nextHop.prefix(8).logHex
                     logger.debug("Converting to HEADER_2: dest=\(destHex), nextHop=\(nextHopHex), hops=\(entry.hopCount)")
                     // M1: Send on specific interface when path is known
                     let outboundId = entry.interfaceId.isEmpty ? nil : entry.interfaceId
                     if let outboundId {
-                        try await sendToInterface(routedPacket.encode(), interfaceId: outboundId)
+                        try await sendOnRoute(routedPacket.encode(), interfaceId: outboundId, to: packet.destination)
                     } else {
                         try await sendToAllInterfaces(routedPacket)
                     }
@@ -1517,7 +1769,7 @@ public actor ReticulumTransport {
                         let outboundId = entry.interfaceId.isEmpty ? nil : entry.interfaceId
                         if let outboundId {
                             logger.debug("Sending as HEADER_1 via specific interface '\(outboundId)'")
-                            try await sendToInterface(packet.encode(), interfaceId: outboundId)
+                            try await sendOnRoute(packet.encode(), interfaceId: outboundId, to: packet.destination)
                         } else {
                             logger.debug("Sending as HEADER_1 (direct broadcast)")
                             try await sendToAllInterfaces(packet)
@@ -1535,39 +1787,6 @@ public actor ReticulumTransport {
         case .transport:
             // HEADER_2: Route via path table
             try await sendViaPath(packet)
-        }
-    }
-
-    /// Send a packet and auto-register a receipt for proof-of-delivery.
-    ///
-    /// Matches Python Packet.send() which creates a PacketReceipt for non-PLAIN
-    /// destination types. When a PROOF matching the packet hash arrives, the
-    /// callback is invoked.
-    ///
-    /// - Parameters:
-    ///   - packet: Packet to send
-    ///   - receiptCallback: Callback invoked when delivery proof is received
-    ///   - receiptTimeout: Receipt expiry in seconds (default 300)
-    /// - Throws: TransportError if send fails
-    public func send(
-        packet: Packet,
-        receiptCallback: @escaping @Sendable () async -> Void,
-        receiptTimeout: TimeInterval = 300
-    ) async throws {
-        try await send(packet: packet)
-
-        // Register receipt for proof-based delivery confirmation.
-        // Python (Transport.py:947-958) only creates receipts when ALL conditions hold:
-        //   1. packet_type == DATA
-        //   2. destination.type != PLAIN
-        //   3. context NOT in KEEPALIVE..LRPROOF (link-control range)
-        //   4. context NOT in RESOURCE..RESOURCE_RCL (resource range)
-        if packet.header.packetType == .data,
-           packet.header.destinationType != .plain,
-           !PacketContext.isLinkContext(packet.context),
-           !PacketContext.isResourceContext(packet.context) {
-            let packetHash = packet.getTruncatedHash()
-            registerReceipt(hash: packetHash, timeout: receiptTimeout, callback: receiptCallback)
         }
     }
 
@@ -1600,7 +1819,7 @@ public actor ReticulumTransport {
         }
 
         let linkId = packet.destination
-        let linkIdHex = linkId.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let linkIdHex = linkId.prefix(8).logHex
         let attachedId = await activeLinks[linkId]?.attachedInterfaceId
 
         if let attachedId {
@@ -1657,7 +1876,7 @@ public actor ReticulumTransport {
             data: packet.data
         )
 
-        let encodedHex = routedPacket.encode().prefix(20).map { String(format: "%02x", $0) }.joined()
+        let encodedHex = routedPacket.encode().prefix(20).logHex
         logger.debug("HEADER_2 packet encoded: \(encodedHex)...")
 
         return routedPacket
@@ -1669,12 +1888,11 @@ public actor ReticulumTransport {
     /// - Throws: TransportError if all sends fail
     private func sendToAllInterfaces(_ packet: Packet) async throws {
         let encoded = packet.encode()
-        let destHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
-        let contextStr = String(format: "0x%02x", packet.context)
-        let headerHex = encoded.prefix(2).map { String(format: "%02x", $0) }.joined()
-        let fullHex = encoded.prefix(40).map { String(format: "%02x", $0) }.joined()
+        let destHex = packet.destination.prefix(8).logHex
+        let headerHex = encoded.prefix(2).logHex
+        let fullHex = encoded.prefix(40).logHex
 
-        logger.debug("Sending \(encoded.count) bytes: header=\(headerHex), dest=\(destHex), context=\(contextStr), headerType=\(String(describing: packet.header.headerType)), transportType=\(String(describing: packet.header.transportType)), destType=\(String(describing: packet.header.destinationType)), packetType=\(String(describing: packet.header.packetType)), interfaces=\(self.interfaces.count)")
+        logger.debug("Sending \(encoded.count) bytes: header=\(headerHex), dest=\(destHex), context=0x\(String(packet.context, radix: 16)), headerType=\(String(describing: packet.header.headerType)), transportType=\(String(describing: packet.header.transportType)), destType=\(String(describing: packet.header.destinationType)), packetType=\(String(describing: packet.header.packetType)), interfaces=\(self.interfaces.count)")
         logger.debug("First 40 bytes: \(fullHex)")
         var successCount = 0
         var lastError: Error?
@@ -1711,7 +1929,21 @@ public actor ReticulumTransport {
             }
         }
 
-        logger.info("Broadcast complete: \(successCount) interface(s)")
+        logger.debug("Broadcast complete: \(successCount) interface(s)")
+    }
+
+    /// Send one of our own announces and report what happened on each interface.
+    ///
+    /// Same path as `send(packet:)` takes for an announce; that one discards
+    /// the report.
+    ///
+    /// - Parameter excluded: Interfaces to leave out.
+    /// - Throws: `TransportError.noInterfacesAvailable` with no interfaces, or
+    ///   `sendFailed` if nothing was sent and an interface failed.
+    public func sendAnnounce(_ packet: Packet, excluding excluded: Set<String> = []) async throws -> AnnounceSendReport {
+        precondition(packet.header.packetType == .announce, "not an announce")
+        guard !interfaces.isEmpty else { throw TransportError.noInterfacesAvailable }
+        return try await sendAnnounceFiltered(packet, excluding: excluded)
     }
 
     /// Send an announce with per-interface mode filtering and bandwidth cap.
@@ -1724,21 +1956,31 @@ public actor ReticulumTransport {
     /// For outbound (originator) announces, sourceMode is nil (we are the source).
     ///
     /// - Parameter packet: Announce packet to send
+    /// - Returns: What happened on each interface.
     /// - Throws: TransportError if all sends fail
-    private func sendAnnounceFiltered(_ packet: Packet) async throws {
+    @discardableResult
+    private func sendAnnounceFiltered(_ packet: Packet, excluding excluded: Set<String> = []) async throws -> AnnounceSendReport {
         let encoded = packet.encode()
-        let destHex = packet.destination.prefix(4).map { String(format: "%02x", $0) }.joined()
+        let destHex = packet.destination.prefix(4).logHex
         let isLocal = isLocalDestination(packet.destination)
         let now = Date()
 
         var successCount = 0
         var lastError: Error?
+        var report = AnnounceSendReport()
 
         for (id, interface) in interfaces {
-            guard interface.state == .connected else { continue }
             // See the note in `send`. An announce doubled on a BLE mesh is
             // doubled airtime on every radio attached beside it.
             guard interfaceTransmitsDirectly(id) else { continue }
+            guard !excluded.contains(id) else {
+                report.outcomes[id] = .excluded
+                continue
+            }
+            guard interface.state == .connected else {
+                report.outcomes[id] = .notConnected
+                continue
+            }
 
             // Apply AnnounceFilter: for originator announces, sourceMode is nil
             guard AnnounceFilter.shouldForward(
@@ -1747,6 +1989,7 @@ public actor ReticulumTransport {
                 isLocalDestination: isLocal
             ) else {
                 logger.debug("Filtered out announce for \(destHex) on interface '\(id)' (mode=\(String(describing: interface.config.mode)))")
+                report.outcomes[id] = .filtered
                 continue
             }
 
@@ -1760,9 +2003,11 @@ public actor ReticulumTransport {
                     hops: packet.header.hopCount,
                     emitted: AnnounceQueueEntry.announceEmitted(from: packet.data),
                     encoded: encoded,
+                    isOwn: true,
                     on: id,
                     now: now
                 )
+                report.outcomes[id] = .queued
                 continue
             }
 
@@ -1771,6 +2016,10 @@ public actor ReticulumTransport {
                 let transmitData = applyIFAC(raw: encoded, interfaceId: id)
                 try await interface.send(transmitData)
                 successCount += 1
+                report.outcomes[id] = .sent
+                ownAnnounceSent(packet.destination,
+                                emitted: AnnounceQueueEntry.announceEmitted(from: packet.data),
+                                on: id, at: now)
 
                 // Update bandwidth tracking
                 let bitrate = interface.config.bitrate
@@ -1783,6 +2032,7 @@ public actor ReticulumTransport {
                 logger.debug("Sent announce for \(destHex) via '\(id)'")
             } catch {
                 lastError = error
+                report.outcomes[id] = .failed(error.localizedDescription)
                 logger.warning("Failed to send announce on \(id, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
@@ -1795,6 +2045,7 @@ public actor ReticulumTransport {
                 logger.debug("Announce for \(destHex, privacy: .public) filtered on all interfaces")
             }
         }
+        return report
     }
 
     /// Send a packet via path table lookup (routed).
@@ -1806,7 +2057,7 @@ public actor ReticulumTransport {
     /// - Throws: TransportError if send fails (but NOT for missing path)
     private func sendViaPath(_ packet: Packet) async throws {
         let destHash = packet.destination
-        let destHex = destHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let destHex = destHash.prefix(8).logHex
 
         // Look up path in path table
         guard let pathEntry = await pathTable.lookup(destinationHash: destHash) else {
@@ -1854,11 +2105,27 @@ public actor ReticulumTransport {
         let encoded = packet.encode()
         logger.debug("Sending \(encoded.count) bytes via '\(interfaceId)' (type=\(String(describing: packet.header.packetType)))")
         do {
-            try await interface.send(encoded)
+            try await interface.send(applyIFAC(raw: encoded, interfaceId: interfaceId))
             logger.debug("Routed packet sent via interface '\(interfaceId)'")
         } catch {
             logger.error("Send failed via '\(interfaceId)': \(error.localizedDescription)")
+            await dropRoute(to: destHash, over: interfaceId)
             throw TransportError.sendFailed(interfaceId: interfaceId, underlying: error.localizedDescription)
+        }
+    }
+
+    /// The bytes that name this client's tunnel to the node behind
+    /// `interfaceId`, ready for `TCPInterface.setConnectionPreamble`.
+    ///
+    /// Nil if signing fails: the connection still works, and the node only
+    /// needs a fresh announce after a reconnect, as before.
+    public func tunnelPreamble(identity: Identity, interfaceName: String, interfaceId: String) -> Data? {
+        do {
+            let packet = try TunnelSynthesis.packet(identity: identity, interfaceName: interfaceName)
+            return applyIFAC(raw: packet.encode(), interfaceId: interfaceId)
+        } catch {
+            logger.error("Could not name the tunnel on \(interfaceId, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
         }
     }
 
@@ -1885,7 +2152,85 @@ public actor ReticulumTransport {
         } catch {
             throw TransportError.sendFailed(interfaceId: interfaceId, underlying: error.localizedDescription)
         }
+
+        // Nodes count an announce however it was sent.
+        if let packet = try? Packet(from: data), packet.header.packetType == .announce,
+           isLocalDestination(packet.destination) {
+            ownAnnounceSent(packet.destination,
+                            emitted: AnnounceQueueEntry.announceEmitted(from: packet.data),
+                            on: interfaceId, at: Date())
+        }
     }
+
+    /// Send on the interface a route names, and give the route up if that fails.
+    private func sendOnRoute(_ data: Data, interfaceId: String, to destination: Data) async throws {
+        do {
+            try await sendToInterface(data, interfaceId: interfaceId)
+        } catch {
+            await dropRoute(to: destination, over: interfaceId)
+            throw error
+        }
+    }
+
+    /// Forget a route whose own interface would not take a packet, and ask for
+    /// another, so that the next try does not pick the same dead one.
+    ///
+    /// Only when something else is connected to ask through. With nothing else
+    /// up there is no better route to be had, and the one we hold is good again
+    /// the moment its interface is.
+    private func dropRoute(to destination: Data, over interfaceId: String) async {
+        guard hasConnection(besides: interfaceId),
+              await pathTable.expirePath(destinationHash: destination, ifInterface: interfaceId) else { return }
+        logger.notice("\(interfaceId, privacy: .public) would not send; dropped the route to \(destination.prefix(8).logHex) and asking for another")
+        // Not awaited: stamping the request takes a moment, and the caller has
+        // an error to report. Not held to the usual interval either: an answer
+        // to an earlier request was refused while this route stood.
+        Task { await self.requestPath(for: destination) }
+    }
+
+    /// A link request sent over `interfaceId` was never answered: forget that
+    /// route, unless a better one has replaced it, and ask for another. Returns
+    /// whether a different connection is up to carry the next try.
+    ///
+    /// `emitted` is when the announce behind the dialled route was made. A
+    /// route from a later one, learned during the dial, was not tried and stays.
+    ///
+    /// A relay keeps its route when there is no other connection, as before.
+    public func linkNeverAnswered(to destination: Data, over interfaceId: String, emitted: UInt64) async -> Bool {
+        let other = hasConnection(besides: interfaceId)
+        if other || !transportEnabled {
+            await pathTable.expirePath(destinationHash: destination, ifInterface: interfaceId, emitted: emitted)
+        }
+        onDiagnostic?("[ROUTE] \(destination.prefix(8).logHex) no answer on \(interfaceId), \(other ? "another connection is up" : "nothing else is up")")
+        return other
+    }
+
+    /// Say in the log which connection a send is about to use.
+    public func logRoute(of kind: String, to destination: Data, link: Link? = nil) async {
+        guard let onDiagnostic else { return }
+        let route = await pathTable.lookup(destinationHash: destination)
+        let linked = await link?.attachedInterfaceId
+        onDiagnostic("[ROUTE] \(kind) to \(destination.prefix(8).logHex) on \(linked ?? route?.interfaceId ?? "no known route") hops=\(route.map { String($0.hopCount) } ?? "?")")
+    }
+
+    private func hasConnection(besides interfaceId: String) -> Bool {
+        interfaces.contains { $0.key != interfaceId && $0.value.state == .connected && interfaceTransmitsDirectly($0.key) }
+    }
+
+    /// Give up a link that would not take a packet, and the route it rode.
+    ///
+    /// A link reads active until its keepalives run out, minutes after its
+    /// interface died, and would be picked for every retry until then. One that
+    /// was heard from moments ago is left alone: that was a blip, and closing it
+    /// would end any transfer it is carrying.
+    public func linkWouldNotSend(_ link: Link) async {
+        guard let interfaceId = await link.attachedInterfaceId, hasConnection(besides: interfaceId) else { return }
+        if let heard = await link.lastInboundAt, Date().timeIntervalSince(heard) < Self.recentlyHeard { return }
+        await link.close(reason: .transportError)
+        await dropRoute(to: await link.destinationHash, over: interfaceId)
+    }
+
+    private static let recentlyHeard: TimeInterval = 5
 
     // MARK: - Inbound Packet Routing
 
@@ -1905,7 +2250,7 @@ public actor ReticulumTransport {
     ///     a radio, and in tests that inject packets directly.
     public func receive(packet: Packet, from interfaceId: String, signal: PacketRadioStats? = nil) async {
         let destHash = packet.destination
-        let destHex = destHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let destHex = destHash.prefix(8).logHex
         onDiagnostic?("[RECV] type=\(packet.header.packetType) dest=\(destHex) from=\(interfaceId) len=\(packet.data.count)")
 
         // C1+C2+C5: packet_filter() equivalent — runs UNCONDITIONALLY (not gated on transportEnabled)
@@ -1991,10 +2336,7 @@ public actor ReticulumTransport {
         // Route based on packet type
         switch packet.header.packetType {
         case .announce:
-            // Log full dest hash for announce to help debug telephony announce reception
-            let fullDestHex = destHash.map { String(format: "%02x", $0) }.joined()
-            onDiagnostic?("[RECV_ANNOUNCE] fullDest=\(fullDestHex) from=\(interfaceId)")
-            logger.info("Processing ANNOUNCE packet from interface \(interfaceId)")
+            logger.debug("Processing ANNOUNCE packet from interface \(interfaceId)")
             await processAnnounce(packet: packet, from: interfaceId)
 
         case .linkRequest:
@@ -2005,8 +2347,8 @@ public actor ReticulumTransport {
         case .proof:
             // C9+C10: Restructured proof dispatch matching Python priority order.
             // Python checks: link_table → pending_links → active_links → reverse_table → local callbacks
-            let proofDestHex = destHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-            let proofFullHex = destHash.map { String(format: "%02x", $0) }.joined()
+            let proofDestHex = destHash.prefix(8).logHex
+            let proofFullHex = destHash.logHex
             logger.debug("PROOF received: dest=\(proofDestHex), full=\(proofFullHex), context=0x\(String(format: "%02x", packet.context)), dataLen=\(packet.data.count)")
 
             // C9: Transport link proof forwarding — check linkTable FIRST (before pendingLinks)
@@ -2046,19 +2388,18 @@ public actor ReticulumTransport {
                 }
 
                 // ALSO check local proof callbacks (not exclusive with reverse table)
-                if let entry = pendingProofCallbacks.removeValue(forKey: destHash) {
-                    logger.info("Matched delivery proof callback for \(proofDestHex), invoking callback")
-                    Task { await entry.callback() }
+                if let entry = pendingProofCallbacks[destHash] {
+                    if entry.expected.isProven(by: packet.data) {
+                        pendingProofCallbacks.removeValue(forKey: destHash)
+                        logger.info("Matched delivery proof callback for \(proofDestHex), invoking callback")
+                        Task { await entry.callback() }
+                    } else {
+                        logger.warning("Ignored a proof with a bad signature for \(proofDestHex)")
+                    }
                     handled = true
                 }
 
                 // E13: Check receipts — Python checks ALL receipts regardless of reverse table match
-                if let idx = receipts.firstIndex(where: { $0.hash == destHash }) {
-                    let receipt = receipts.remove(at: idx)
-                    Task { await receipt.callback() }
-                    handled = true
-                }
-
                 if let pending = validatedReceipts[destHash] {
                     var proof = packet
                     proof.receivingInterface = interfaceId
@@ -2098,7 +2439,7 @@ public actor ReticulumTransport {
                 return
             }
 
-            let dataDestHex = destHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+            let dataDestHex = destHash.prefix(8).logHex
             logger.debug("DATA packet received: destType=\(String(describing: packet.header.destinationType)), dest=\(dataDestHex), ctx=0x\(String(format: "%02x", packet.context)), dataLen=\(packet.data.count)")
             if packet.header.destinationType == .link {
                 // Link DATA packet - route to link
@@ -2133,7 +2474,11 @@ public actor ReticulumTransport {
             return
         }
         if let limit = destination.maxInboundLinks {
-            let open = activeLinks.values.filter { !$0.initiator && $0.destination.hash == packet.destination }.count
+            var open = 0
+            for link in activeLinks.values where !link.initiator && link.destination.hash == packet.destination {
+                // One that has ended keeps its place here until the next cleanup.
+                if await !link.state.isTerminal { open += 1 }
+            }
             guard open < limit else {
                 onDiagnostic?("[LINKREQUEST] dest \(hexPrefix) already has \(open) links, ignoring")
                 return
@@ -2207,7 +2552,7 @@ public actor ReticulumTransport {
             let linkIdHex = await establishedLink.linkId.prefix(8).map { String(format: "%02x", $0) }.joined()
             diagCallback?("[LINK] \(linkIdHex) established (responder)")
             capturedLogger.info("Link \(linkIdHex) established (responder)")
-            // Invoke any callback set by the destination (e.g., LXST telephony)
+            // Invoke any callback set by the destination (e.g., an application's own link handler)
             if existingEstablishedCallback != nil {
                 diagCallback?("[LINK] invoking dest established callback for \(linkIdHex)")
                 await existingEstablishedCallback?(establishedLink)
@@ -2222,6 +2567,17 @@ public actor ReticulumTransport {
         do {
             let proofPacket = try await link.createProofPacket()
             let proofData = proofPacket.encode()
+
+            // Everything the LRRTT needs comes before the proof that asks for
+            // it: from a phone next to this one it is back in milliseconds, and
+            // it used to find no such link and be dropped.
+            try await link.deriveResponderKeys()
+            // H2: Track which interface the link was established on
+            await link.setAttachedInterface(interfaceId)
+            activeLinks[incomingRequest.linkId] = link
+            // Someone who opens a link and goes quiet doesn't get to keep it.
+            await link.startEstablishmentTimeout(
+                LinkConstants.establishmentTimeout(hops: Int(packet.header.hopCount) + 1))
 
             logger.info("Sending PROOF (\(proofData.count) bytes) for link \(linkIdHex)")
 
@@ -2241,19 +2597,11 @@ public actor ReticulumTransport {
                 try await sendRawBytes(proofData)
             }
 
-            // Derive keys for decrypting LRRTT
-            try await link.deriveResponderKeys()
-
-            // Store link as pending (waiting for LRRTT to complete establishment)
-            activeLinks[incomingRequest.linkId] = link
-            // H2: Track which interface the link was established on
-            await link.setAttachedInterface(interfaceId)
-            logger.debug("Link \(linkIdHex) stored in activeLinks, awaiting LRRTT")
-
             logger.info("LINKREQUEST accepted for \(hexPrefix, privacy: .public)..., PROOF sent, awaiting LRRTT")
 
         } catch {
             logger.warning("Failed to create/send PROOF for \(hexPrefix, privacy: .public)...: \(error.localizedDescription, privacy: .public)")
+            activeLinks.removeValue(forKey: incomingRequest.linkId)
             await link.close(reason: TeardownReason.timeout)
         }
     }
@@ -2265,15 +2613,18 @@ public actor ReticulumTransport {
 
     /// Handle PROOF for a pending link.
     ///
-    /// Validates the proof and moves the link from pending to active.
+    /// Validates the proof and moves the link from pending to active. A proof
+    /// that doesn't check out is ignored and the link goes on waiting: anyone
+    /// can send one, and closing on it let a stray packet stop a connection
+    /// whose real proof was a moment behind.
     ///
     /// - Parameters:
     ///   - packet: PROOF packet
     ///   - link: The pending link that this proof is for
     ///   - interfaceId: ID of interface that received the PROOF (H2)
     private func handleLinkProof(_ packet: Packet, link: Link, from interfaceId: String) async {
-        let proofDestHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
-        let proofDataHex = packet.data.prefix(20).map { String(format: "%02x", $0) }.joined()
+        let proofDestHex = packet.destination.prefix(8).logHex
+        let proofDataHex = packet.data.prefix(20).logHex
         logger.debug("Processing PROOF for dest=\(proofDestHex), data length=\(packet.data.count) bytes, data: \(proofDataHex)...")
 
         // C12: LRPROOF hop count check on local delivery
@@ -2284,16 +2635,14 @@ public actor ReticulumTransport {
 
         do {
             logger.debug("Calling link.processProof...")
-            try await link.processProof(packet.data)
+            // H2: the link takes the interface it was established on, and moves
+            // from pending to active, before it is used. The answer to its first
+            // packet used to find no active link when the other end was close.
+            let linkId = packet.destination
+            try await link.processProof(packet.data, from: interfaceId) { [weak self] in
+                await self?.activate(link, linkId: linkId)
+            }
             logger.debug("link.processProof succeeded!")
-
-            // Move from pending to active
-            let linkId = await link.linkId
-            pendingLinks.removeValue(forKey: linkId)
-            activeLinks[linkId] = link
-
-            // H2: Track which interface the link was established on
-            await link.setAttachedInterface(interfaceId)
 
             // M10: Mark path as responsive after successful link establishment
             let destHash = await link.destinationHash
@@ -2302,18 +2651,33 @@ public actor ReticulumTransport {
             // L5: Record LRPROOF hash to prevent re-processing on shared-medium interfaces
             await packetHashlist.record(packet.getFullHash())
 
-            let hexPrefix = linkId.prefix(8).map { String(format: "%02x", $0) }.joined()
+            let hexPrefix = linkId.prefix(8).logHex
             logger.info("Link \(hexPrefix) moved to activeLinks, total=\(self.activeLinks.count)")
 
+        } catch LinkError.invalidProof(let reason) {
+            logger.warning("Ignored a link proof that doesn't check out: \(reason, privacy: .public)")
+        } catch LinkError.invalidState {
+            // A second copy, by another route, of a proof already accepted.
+            logger.debug("Ignored a link proof for a link that isn't waiting for one")
         } catch {
-            // PROOF validation failed - close link
+            // The proof was good and the link could not be brought up from it.
             logger.error("PROOF processing failed: \(error.localizedDescription)")
             await link.close(reason: .proofInvalid)
             pendingLinks.removeValue(forKey: packet.destination)
+            activeLinks.removeValue(forKey: packet.destination)
 
-            let hexPrefix = packet.destination.prefix(4).map { String(format: "%02x", $0) }.joined()
-            logger.warning("Link \(hexPrefix, privacy: .public)... PROOF validation failed: \(error.localizedDescription, privacy: .public)")
+            let hexPrefix = packet.destination.prefix(4).logHex
+            logger.warning("Link \(hexPrefix, privacy: .public)... could not be set up: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    /// Move a link from pending to active, or end one given up on meanwhile.
+    private func activate(_ link: Link, linkId: Data) async {
+        guard pendingLinks.removeValue(forKey: linkId) != nil else {
+            await link.close(reason: .initiatorClosed)
+            return
+        }
+        activeLinks[linkId] = link
     }
 
     /// Handle announce PROOF (path request response).
@@ -2339,9 +2703,8 @@ public actor ReticulumTransport {
     ///
     /// - Parameter packet: Link DATA packet
     private func handleLinkData(_ packet: Packet, from interfaceId: String) async {
-        let linkHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
-        let activeKeysList = activeLinks.keys.map { $0.prefix(8).map { String(format: "%02x", $0) }.joined() }
-        logger.debug("handleLinkData: dest=\(linkHex), context=0x\(String(format: "%02x", packet.context)), activeLinks=\(activeKeysList), dataLen=\(packet.data.count)")
+        let linkHex = packet.destination.prefix(8).logHex
+        logger.debug("handleLinkData: dest=\(linkHex), context=0x\(String(format: "%02x", packet.context)), activeLinks=\(self.activeLinks.count), dataLen=\(packet.data.count)")
 
         guard let link = activeLinks[packet.destination] else {
             // Not a local link — try forwarding if transport is enabled
@@ -2379,8 +2742,7 @@ public actor ReticulumTransport {
         // Python RNS Packet.pack(): context RESOURCE (0x01) is NOT link-encrypted
         // Other resource contexts (0x02-0x07) ARE link-encrypted
         if ResourcePacketContext.isResourceContext(packet.context) {
-            let ctxHex = String(format: "0x%02x", packet.context)
-            logger.debug("Resource packet detected (context=\(ctxHex)), data=\(packet.data.count) bytes")
+            logger.debug("Resource packet detected (context=\(packet.context)), data=\(packet.data.count) bytes")
 
             if packet.context == ResourcePacketContext.resource {
                 // Data parts (0x01): NOT link-encrypted, pass through directly
@@ -2422,7 +2784,7 @@ public actor ReticulumTransport {
                 if plaintext == expectedLinkId {
                     await link.close(reason: .destinationClosed)
                     activeLinks.removeValue(forKey: packet.destination)
-                    let hexPrefix = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
+                    let hexPrefix = packet.destination.prefix(8).logHex
                     logger.info("Link \(hexPrefix) closed by remote peer (verified)")
                 } else {
                     logger.warning("LINKCLOSE payload mismatch, ignoring")
@@ -2446,12 +2808,12 @@ public actor ReticulumTransport {
                     let plaintext = try await link.decrypt(packet.data)
                     logger.debug("Decrypted LRRTT: \(plaintext.count) bytes")
                     try await link.processLRRTT(plaintext)
-                    let hexPrefix = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
+                    let hexPrefix = packet.destination.prefix(8).logHex
                     logger.info("Link \(hexPrefix) establishment complete (responder)")
                 } catch {
-                    logger.error("Failed to process LRRTT: \(error.localizedDescription)")
-                    await link.close(reason: .timeout)
-                    activeLinks.removeValue(forKey: packet.destination)
+                    // As with a bad proof: ignored, and the real one may still
+                    // come. The establishment timeout ends the link if not.
+                    logger.warning("Ignored an LRRTT that doesn't check out: \(error.localizedDescription)")
                 }
             } else {
                 logger.debug("Ignoring LRRTT (initiator=\(isInitiator), state=\(String(describing: linkState)))")
@@ -2529,12 +2891,10 @@ public actor ReticulumTransport {
         // Everything here is regular encrypted link data (context 0x00 = NONE).
         do {
             let plaintext = try await link.decrypt(packet.data)
-            let first4 = plaintext.prefix(4).map { String(format: "%02x", $0) }.joined()
-            let hasCB = await link.hasPacketCallback
-            logger.debug("Decrypted \(plaintext.count) bytes, data=\(first4), hasCB=\(hasCB)")
+            logger.debug("Decrypted \(plaintext.count) bytes")
 
             // Try generic packet callback first (Python: link.set_packet_callback)
-            // LXST and other protocols use this for raw per-link data delivery
+            // Other protocols use this for raw per-link data delivery
             let delivered = await link.deliverToPacketCallback(data: plaintext, packet: packet)
             if delivered {
                 logger.debug("Delivered to packet callback, dataLen=\(plaintext.count)")
@@ -2547,15 +2907,19 @@ public actor ReticulumTransport {
             // [dest_hash:16][source_hash:16][signature:64][msgpack_payload]
             // Extract destination hash from first 16 bytes and deliver to that callback
             guard plaintext.count >= 16 else {
-                let hexPrefix = packet.destination.prefix(4).map { String(format: "%02x", $0) }.joined()
+                let hexPrefix = packet.destination.prefix(4).logHex
                 logger.warning("Link data too short for LXMF on link \(hexPrefix, privacy: .public)...")
                 return
             }
 
             let lxmfDestHash = Data(plaintext.prefix(16))
-            let lxmfDestHex = lxmfDestHash.prefix(4).map { String(format: "%02x", $0) }.joined()
-            let linkHex = packet.destination.prefix(4).map { String(format: "%02x", $0) }.joined()
-            logger.info("Delivering \(plaintext.count, privacy: .public) bytes from link \(linkHex, privacy: .public)... to LXMF dest \(lxmfDestHex, privacy: .public)...")
+            guard accepts(lxmfDestHash, over: link) else {
+                logger.warning("Dropped link data for \(lxmfDestHash.prefix(4).logHex, privacy: .public)...: not an address this link is for")
+                return
+            }
+            let lxmfDestHex = lxmfDestHash.prefix(4).logHex
+            let linkHex = packet.destination.prefix(4).logHex
+            logger.debug("Delivering \(plaintext.count, privacy: .public) bytes from link \(linkHex, privacy: .public)... to LXMF dest \(lxmfDestHex, privacy: .public)...")
 
             // Deliver to the LXMF destination's callback. Pass the
             // ORIGINAL link packet — its destination is the linkId,
@@ -2567,15 +2931,37 @@ public actor ReticulumTransport {
             // the original link-DATA packet — DIRECT delivery would
             // never advance to `delivered` for the sender even though
             // the message arrived correctly.
+            //
+            // The receiving interface is attached here as the plain-packet
+            // path does (Skywave patch). It is local metadata, not part of
+            // the wire bytes, so the hashes above are unchanged; without it
+            // every DIRECT message arrived with no interface recorded.
+            var linkPacket = packet
+            linkPacket.receivingInterface = interfaceId
             await callbackManager.deliver(
                 data: plaintext,
-                packet: packet,
+                packet: linkPacket,
                 to: lxmfDestHash
             )
         } catch {
-            let hexPrefix = packet.destination.prefix(4).map { String(format: "%02x", $0) }.joined()
+            let hexPrefix = packet.destination.prefix(4).logHex
             logger.warning("Failed to decrypt link data for \(hexPrefix, privacy: .public)...: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    /// Whether data that names `address` may be delivered from `link`.
+    ///
+    /// The address comes from the data itself, so on its own it says nothing. In
+    /// Python the link's packet callback belongs to one LXMF router, which only
+    /// takes messages for its own delivery destinations.
+    ///
+    /// - On a link opened to one of our destinations: that destination.
+    /// - On a link we opened, where the other end answers over it: a destination
+    ///   of the identity the link was opened with.
+    private func accepts(_ address: Data, over link: Link) -> Bool {
+        guard link.initiator else { return address == link.destination.hash }
+        guard let owner = destinations[address]?.identity else { return false }
+        return owner.publicKeys == link.localIdentity.publicKeys
     }
 
     /// Check if data has valid LXMF message structure.
@@ -2626,11 +3012,9 @@ public actor ReticulumTransport {
     ///   - interfaceId: ID of interface that received the packet
     private func handleRegularData(_ packet: Packet, from interfaceId: String) async {
         let destHash = packet.destination
-        let hexPrefix = destHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let hexPrefix = destHash.prefix(8).logHex
 
-        // Debug: list all registered destinations
-        let registeredDests = destinations.keys.map { $0.prefix(8).map { String(format: "%02x", $0) }.joined() }
-        logger.debug("handleRegularData: destHash=\(hexPrefix), registeredDests=\(registeredDests), destType=\(String(describing: packet.header.destinationType))")
+        logger.debug("handleRegularData: destHash=\(hexPrefix), registeredDests=\(self.destinations.count), destType=\(String(describing: packet.header.destinationType))")
 
         // Check if destination is local
         guard let destination = destinations[destHash] else {
@@ -2646,7 +3030,7 @@ public actor ReticulumTransport {
             return
         }
 
-        logger.info("Destination \(hexPrefix) IS local, proceeding to decrypt")
+        logger.debug("Destination \(hexPrefix) IS local, proceeding to decrypt")
 
         // Determine data to deliver - decrypt if needed
         var deliveryData = packet.data
@@ -2692,7 +3076,7 @@ public actor ReticulumTransport {
                     deliveryData = try identity.decrypt(packet.data, identityHash: identityHash)
                 }
 
-                let dataHex = deliveryData.prefix(16).map { String(format: "%02x", $0) }.joined()
+                let dataHex = deliveryData.prefix(16).logHex
                 logger.debug("Decrypted SINGLE packet: \(deliveryData.count) bytes, data[0:16]=\(dataHex)")
             } catch {
                 logger.error("Decryption failed: \(error.localizedDescription)")
@@ -2735,6 +3119,7 @@ public actor ReticulumTransport {
         // from the proof destination's type, and using .plain produces a malformed proof
         // that Python/Android receivers cannot validate against the original packet.
         if packet.header.destinationType == .single,
+           !ownerProvenDestinations.contains(destHash),
            let identity = destination.identity,
            identity.hasPrivateKeys {
             do {
@@ -2845,7 +3230,7 @@ public actor ReticulumTransport {
         // Handle result
         switch result {
         case .ignored(let reason):
-            let hexPrefix = packet.destination.prefix(4).map { String(format: "%02x", $0) }.joined()
+            let hexPrefix = packet.destination.prefix(4).logHex
             logger.debug("Announce ignored (\(String(describing: reason), privacy: .public)) for \(hexPrefix, privacy: .public)...")
 
         case .recorded(let destHash):
@@ -2877,12 +3262,12 @@ public actor ReticulumTransport {
                     }
                 }
             }
-            let hexPrefix = destHash.prefix(4).map { String(format: "%02x", $0) }.joined()
+            let hexPrefix = destHash.prefix(4).logHex
             logger.info("Path recorded for destination \(hexPrefix, privacy: .public)...")
             await processPendingPackets(for: destHash)
 
         case .recordedAndRebroadcast(let destHash, let rebroadcastPacket):
-            let hexPrefix = destHash.prefix(4).map { String(format: "%02x", $0) }.joined()
+            let hexPrefix = destHash.prefix(4).logHex
             let isLocal = isLocalDestination(destHash)
 
             // L2: Local rebroadcast detection (moved here, after validation)
@@ -3105,6 +3490,7 @@ public actor ReticulumTransport {
                         hops: action.hops,
                         emitted: AnnounceQueueEntry.announceEmitted(from: action.packet.data),
                         encoded: encoded,
+                        isOwn: false,
                         on: id
                     )
                     continue
@@ -3144,65 +3530,77 @@ public actor ReticulumTransport {
             )
         }
         heldAnnounces.removeAll()
+    }
 
-        // E5: Process announce queues (one per interface per cycle).
-        // Python (Interface.py:246): drain min-hop first, then oldest arrival.
-        let now = Date()
-        for (id, _) in interfaces {
-            guard var queue = announceQueues[id], !queue.isEmpty else { continue }
-            guard interfaces[id]?.state == .connected else { continue }
-            // A mesh parent transmits nothing of its own; its children each
-            // hold their own queue.
-            guard interfaceTransmitsDirectly(id) else { continue }
-            // Remove expired
-            queue.removeAll { now.timeIntervalSince($0.time) > TransportConstants.QUEUED_ANNOUNCE_LIFE }
-            // Check bandwidth cap
-            if let allowedAt = announceAllowedAt[id], now < allowedAt {
-                announceQueues[id] = queue
+    /// E5: Send the next held announce on each interface that may carry one.
+    ///
+    /// Python (Interface.py:246): min-hop first, then oldest arrival.
+    ///
+    /// Each entry leaves the queue, and its airtime is booked, before the send
+    /// suspends. An announce queued during the send would otherwise be lost,
+    /// and a second drain could send the same one twice.
+    private func drainAnnounceQueues() async {
+        for id in Array(announceQueues.keys) {
+            let now = Date()
+            guard let interface = interfaces[id] else { continue }
+            // Our own announce isn't kept for an interface that went down: the
+            // app announces again when it is back, and this one would be extra.
+            let connected = interface.state == .connected
+            announceQueues[id]?.removeAll {
+                now.timeIntervalSince($0.time) > TransportConstants.QUEUED_ANNOUNCE_LIFE || ($0.isOwn && !connected)
+            }
+            guard let queue = announceQueues[id], !queue.isEmpty else {
+                announceQueues[id] = nil
                 continue
             }
-            // Select min-hop entry; among equal hops, pick oldest (earliest arrival)
-            if !queue.isEmpty {
-                let minHops = queue.min(by: { $0.hops < $1.hops })!.hops
-                let candidates = queue.enumerated().filter { $0.element.hops == minHops }
-                let oldest = candidates.min(by: { $0.element.time < $1.element.time })!
-                let entry = oldest.element
-                queue.remove(at: oldest.offset)
-                do {
-                    // E8: IFAC is applied here rather than at queueing time.
-                    // The queue holds the plain encoding — the same bytes the
-                    // immediate path hands to `applyIFAC` — so an announce that
-                    // waited out a reconnect goes onto an IFAC'd connection
-                    // wearing the same authentication as one that did not.
-                    // Sending `entry.encoded` raw put unauthenticated bytes on
-                    // any connection with a network name, and every queued
-                    // announce would have been dropped at the far end.
-                    try await interfaces[id]?.send(applyIFAC(raw: entry.encoded, interfaceId: id))
-                    let bitrate = interfaces[id]?.config.bitrate ?? 0
-                    if bitrate > 0 {
-                        let txTime = Double(entry.encoded.count * 8) / Double(bitrate)
-                        announceAllowedAt[id] = now.addingTimeInterval(txTime / TransportConstants.ANNOUNCE_CAP)
-                    }
-                } catch {
-                    logger.warning("Failed to send queued announce via \(id, privacy: .public)")
-                }
+            // A mesh parent transmits nothing of its own; its children each
+            // hold their own queue.
+            guard connected, interfaceTransmitsDirectly(id) else { continue }
+            guard let next = queue.indices
+                .filter({ releaseTime(of: queue[$0], on: id) <= now })
+                .min(by: { (queue[$0].hops, queue[$0].time) < (queue[$1].hops, queue[$1].time) })
+            else { continue }
+
+            let entry = queue[next]
+            announceQueues[id]?.remove(at: next)
+            let bitrate = interface.config.bitrate
+            if bitrate > 0 {
+                let txTime = Double(entry.encoded.count * 8) / Double(bitrate)
+                announceAllowedAt[id] = now.addingTimeInterval(txTime / TransportConstants.ANNOUNCE_CAP)
             }
-            announceQueues[id] = queue.isEmpty ? nil : queue
+            do {
+                // E8: IFAC is applied here rather than at queueing time.
+                // The queue holds the plain encoding — the same bytes the
+                // immediate path hands to `applyIFAC` — so an announce that
+                // waited out a reconnect goes onto an IFAC'd connection
+                // wearing the same authentication as one that did not.
+                // Sending `entry.encoded` raw put unauthenticated bytes on
+                // any connection with a network name, and every queued
+                // announce would have been dropped at the far end.
+                try await interface.send(applyIFAC(raw: entry.encoded, interfaceId: id))
+                if entry.isOwn {
+                    ownAnnounceSent(entry.destination, emitted: entry.emitted, on: id, at: now)
+                    onDiagnostic?("[ANNOUNCE] held announce for \(entry.destination.prefix(8).logHex) sent on \(id)")
+                }
+            } catch {
+                logger.warning("Failed to send queued announce via \(id, privacy: .public)")
+            }
         }
+        scheduleAnnounceQueueWake()
     }
 
     /// H3: Clean up closed links from pendingLinks and activeLinks dictionaries.
     /// Prevents unbounded memory growth from accumulated dead links.
+    ///
+    /// Python also expires the path to a destination whose link never came up
+    /// (`Transport.jobs`). Callers here do that themselves when they give up on
+    /// a link, which is minutes before its own timeout can close it; by then
+    /// the path may be a new one, and good. See port-deviations.md.
     private func cleanupLinks() async {
         for (linkId, link) in pendingLinks {
             let linkState = await link.state
             if linkState.isTerminal {
                 pendingLinks.removeValue(forKey: linkId)
-                // Non-transport: expire path for rediscovery (Python Transport.py:699)
-                if !transportEnabled {
-                    let destHash = await link.destinationHash
-                    await pathTable.expirePath(destinationHash: destHash)
-                }
             }
         }
         for (linkId, link) in activeLinks {
@@ -3221,8 +3619,48 @@ public actor ReticulumTransport {
         tableCullCounter += 1
         guard tableCullCounter % 5 == 0 else { return }
         let activeIds = Set(interfaces.keys)
-        await pathTable.cleanup(activeInterfaceIds: activeIds)
+        await pathTable.cleanup(activeInterfaceIds: activeIds, keepingKeysFor: PathEntry.standardExpiration)
         await cleanupLinks()
+    }
+
+    /// Clear out what has ended or expired, on a node that doesn't relay.
+    ///
+    /// Python runs its table jobs on every instance. Here they ran only from
+    /// the retransmission loop, which only a relaying node starts, so on an
+    /// ordinary phone finished links, receipts and expired paths stayed until
+    /// the app closed.
+    ///
+    /// Not the same pass as `periodicTableCleanup`: that one also drops paths
+    /// whose interface is gone, and on a phone a path restored at launch names
+    /// an interface that hasn't come up yet.
+    func runHousekeeping(cleaningPaths: Bool) async {
+        cleanupDiscoveryPathRequests()
+        await cleanupLinks()
+        if cleaningPaths {
+            await pathTable.cleanup(keepingKeysFor: PathEntry.standardExpiration)
+        }
+    }
+
+    /// How often `runHousekeeping` runs. Paths are cleaned every fourth time.
+    private var housekeepingInterval: TimeInterval = 15
+    func setHousekeepingIntervalForTesting(_ interval: TimeInterval) { housekeepingInterval = interval }
+
+    /// Started with the first interface and left running; it does nothing while
+    /// the retransmission loop is doing the same work.
+    private func startHousekeeping() {
+        guard housekeepingTask == nil else { return }
+        let interval = housekeepingInterval
+        housekeepingTask = Task { [weak self] in
+            var pass = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(interval / 3))
+                guard let self else { return }
+                pass += 1
+                if await self.retransmissionTask == nil {
+                    await self.runHousekeeping(cleaningPaths: pass % 4 == 0)
+                }
+            }
+        }
     }
 
     /// Clean up expired discovery path requests and periodic maintenance.
@@ -3230,7 +3668,6 @@ public actor ReticulumTransport {
         // E12: Cull pending local path requests for removed interfaces
         pendingLocalPathRequests = pendingLocalPathRequests.filter { interfaces[$0.value] != nil || $0.value.isEmpty }
         // E13: Cull expired receipts
-        receipts.removeAll { Date() > $0.timeout }
         validatedReceipts = validatedReceipts.filter { Date() <= $0.value.timeout }
         let now = Date()
         discoveryPathRequests = discoveryPathRequests.filter { $0.value.timeout > now }
@@ -3246,6 +3683,7 @@ public actor ReticulumTransport {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self = self else { break }
                 await self.processAnnounceRetransmissions()
+                await self.drainAnnounceQueues()
                 await self.cleanupDiscoveryPathRequests()
                 await self.cullTransportTables()
                 await self.periodicTableCleanup()
@@ -3292,6 +3730,10 @@ public actor ReticulumTransport {
         } else {
             transportIdentityHash = nil
             stopRetransmissionLoop()
+            // Announces held for other people go with the relaying.
+            for id in announceQueues.keys {
+                announceQueues[id]?.removeAll { !$0.isOwn }
+            }
             Task { await packetHashlist.save() }
             linkTable.removeAll()
             reverseTable.removeAll()
@@ -3470,20 +3912,6 @@ public actor ReticulumTransport {
     }
 
     // MARK: - E13: Receipt Registration
-
-    /// E13: Register a receipt for proof-based delivery confirmation.
-    ///
-    /// When a PROOF arrives matching the registered hash, the callback is invoked.
-    /// Receipts expire after `timeout` seconds.
-    ///
-    /// - Parameters:
-    ///   - hash: 16-byte truncated packet hash to match
-    ///   - timeout: Expiry time in seconds (default 300)
-    ///   - callback: Async callback to invoke when proof matches
-    public func registerReceipt(hash: Data, timeout: TimeInterval = 300, callback: @escaping @Sendable () async -> Void) {
-        if receipts.count >= maxReceipts { receipts.removeFirst() }
-        receipts.append((hash: hash, callback: callback, timeout: Date().addingTimeInterval(timeout)))
-    }
 
     /// Register a receipt that is concluded only by a proof its owner accepts.
     ///
@@ -3699,6 +4127,12 @@ public actor ReticulumTransport {
     /// packet, no error, and a screen that goes on saying it is looking. The
     /// default is therefore explicit, which is what an external caller always
     /// is; the internal callers pass `automated: true`.
+    private static let anonymousTransportId: Data = {
+        var d = Data(count: 16)
+        _ = d.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
+        return d
+    }()
+
     public func requestPath(for destinationHash: Data, automated: Bool = false) async {
         // Check throttling
         if automated,
@@ -3723,11 +4157,29 @@ public actor ReticulumTransport {
         _ = requestTag.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
 
         // Path request data: destination_hash (16) [+ transport_id (16)] + request_tag (16)
+        // RNS 1.6.0 always sends the transport id (Transport.request_path), and its parser keeps the
+        // id-less form only "after transition". A node that is not a transport has no identity to
+        // name, so a per-run random id stands in; it only has to differ from a real next hop.
         var requestData = destinationHash
-        if transportEnabled, let txHash = transportIdentityHash {
-            requestData.append(txHash)
-        }
+        requestData.append(transportIdentityHash ?? Self.anonymousTransportId)
         requestData.append(requestTag)
+
+        let unstampedData = requestData
+        var stampedExtension = Data()
+
+        // Stamped path request: `| 0xC1 | 0x00 | stamp(14)` over material `destination_hash | tag`,
+        // value 15.8 (Transport.stamp_path_request). On failure it goes out unstamped.
+        if Stamps.stampPathRequests {
+            let material = destinationHash + requestTag
+            let deadline = Date().addingTimeInterval(Stamps.pathRequestStampTimeout)
+            let found = await Task.detached(priority: .userInitiated) {
+                Stamps.generate(workblock: material, cost: Stamps.pathRequestValue,
+                                shouldStop: { Date() > deadline })
+            }.value
+            if let found {
+                stampedExtension = Data([ParsedAnnounce.extPayloadMarker, 0x00]) + found.stamp
+            }
+        }
 
         // Compute destination hash for "Transport.path.request" (PLAIN destination)
         let pathRequestDestHash = Destination.plainHash(appName: "rnstransport", aspects: ["path", "request"])
@@ -3743,16 +4195,12 @@ public actor ReticulumTransport {
             hopCount: 0
         )
 
-        let packet = Packet(
-            header: header,
-            destination: pathRequestDestHash,
-            transportAddress: nil,
-            context: 0x00,
-            data: requestData
-        )
-
-        // Broadcast to all interfaces
-        let encoded = packet.encode()
+        func pathRequestPacket(_ data: Data) -> Data {
+            Packet(header: header, destination: pathRequestDestHash, transportAddress: nil,
+                   context: 0x00, data: data).encode()
+        }
+        let encodedPlain = pathRequestPacket(unstampedData)
+        let encodedStamped = stampedExtension.isEmpty ? encodedPlain : pathRequestPacket(unstampedData + stampedExtension)
         var sentCount = 0
 
         for (id, interface) in interfaces {
@@ -3763,7 +4211,9 @@ public actor ReticulumTransport {
             guard interfaceTransmitsDirectly(id) else { continue }
 
             do {
-                try await interface.send(encoded)
+                // Stamped everywhere: RNS 1.6.2 enforces PR stamps on every
+                // interface (`pr_cost` 15.8 by default) and drops the rest.
+                try await interface.send(applyIFAC(raw: encodedStamped, interfaceId: id))
                 sentCount += 1
                 logger.debug("Path request sent via interface: \(id, privacy: .public)")
             } catch {
@@ -3915,6 +4365,10 @@ public actor ReticulumTransport {
             tagBytes = nil
         }
 
+        // The asker's stamp, which covers the address and the tag, so it holds
+        // when the question is passed on. RNS 1.6.2 drops a question without one.
+        let stamp = data.count == TRUNCATED_HASH_LENGTH * 4 ? Data(data.suffix(TRUNCATED_HASH_LENGTH)) : Data()
+
         // Dedup via unique_tag
         guard let tag = tagBytes else { return }
         let uniqueTag = destinationHash + tag
@@ -3939,6 +4393,13 @@ public actor ReticulumTransport {
         // E12: Track local path requests (no transport_id = local origin)
         if requestingTransportId == nil {
             pendingLocalPathRequests[destinationHash] = receivingInterfaceId ?? ""
+        }
+
+        // 0. Held here, answered for by another of the owner's devices. An
+        // answer from here would move the route off the one that announces.
+        if silentDestinations.contains(destinationHash) {
+            onDiagnostic?("[PATH_REQ] \(destHex) is LOCAL but another device answers for it")
+            return
         }
 
         // 1. Check local destinations
@@ -3994,14 +4455,15 @@ public actor ReticulumTransport {
             // and except the mesh parents, whose children are in this same
             // list and would otherwise each be asked twice.
             //
-            // Unreachable in this app today: every connection is created
-            // `.full`, and `.full` is not in `DISCOVER_PATHS_FOR`, so the guard
-            // above always returns first. See `port-deviations.md`.
+            // In this app only a program using the shared connection on this
+            // device gets here: that connection is `.gateway` and every other
+            // is `.full`, which the guard above turns away. See
+            // `port-deviations.md`.
             for (id, interface) in interfaces {
                 guard id != receivingInterfaceId else { continue }
                 guard interface.state == .connected else { continue }
                 guard interfaceTransmitsDirectly(id) else { continue }
-                await sendPathRequest(for: destinationHash, onInterface: id, tag: tag)
+                await sendPathRequest(for: destinationHash, onInterface: id, tag: tag, stamp: stamp)
             }
         }
     }
@@ -4026,14 +4488,13 @@ public actor ReticulumTransport {
 
         Task { [weak self] in
             guard let self = self else { return }
+            // Both of these add the interface's access code. Sending on the
+            // interface itself left it off, and the asker dropped the answer.
             if let attachedId = attachedInterfaceId,
-               let interface = await self.getInterface(id: attachedId) {
-                try? await interface.send(encoded)
+               await self.getInterface(id: attachedId) != nil {
+                try? await self.sendToInterface(encoded, interfaceId: attachedId)
             } else {
-                for (_, interface) in await self.allInterfaces() {
-                    guard interface.state == .connected else { continue }
-                    try? await interface.send(encoded)
-                }
+                try? await self.sendRawBytes(encoded)
             }
         }
     }
@@ -4065,7 +4526,9 @@ public actor ReticulumTransport {
 
         let header = PacketHeader(
             headerType: .header1,
-            hasContext: false,
+            // On an announcement this says that a ratchet key is inside. The
+            // signature doesn't check out for an asker who isn't told.
+            hasContext: pathEntry.ratchet != nil,
             hasIFAC: false,
             transportType: .broadcast,
             destinationType: .single,
@@ -4111,12 +4574,13 @@ public actor ReticulumTransport {
     /// Send a path request on a specific interface (for forwarding).
     ///
     /// Reference: Python Transport.py:2541-2588
-    private func sendPathRequest(for destinationHash: Data, onInterface interfaceId: String, tag: Data) async {
+    private func sendPathRequest(for destinationHash: Data, onInterface interfaceId: String, tag: Data, stamp: Data = Data()) async {
         var requestData = destinationHash
         if transportEnabled, let txHash = transportIdentityHash {
             requestData.append(txHash)
         }
         requestData.append(tag)
+        requestData.append(stamp)
 
         let pathRequestDestHash = Destination.plainHash(appName: "rnstransport", aspects: ["path", "request"])
         let header = PacketHeader(
@@ -4139,7 +4603,7 @@ public actor ReticulumTransport {
 
         guard let interface = interfaces[interfaceId] else { return }
         do {
-            try await interface.send(encoded)
+            try await interface.send(applyIFAC(raw: encoded, interfaceId: interfaceId))
         } catch {
             logger.warning("Failed to forward path request via \(interfaceId, privacy: .public)")
         }
@@ -4171,11 +4635,6 @@ public actor ReticulumTransport {
         }
 
         return await pathTable.hasPath(for: destinationHash)
-    }
-
-    /// Get all interfaces (for internal use).
-    private func allInterfaces() -> [String: any NetworkInterface] {
-        return interfaces
     }
 }
 
@@ -4227,6 +4686,12 @@ extension ReticulumTransport {
     /// to stay up" and a medium photo that would not send over the Internet, and
     /// iOS reconnects this socket on every return from the background.
     ///
+    /// A link still waiting for its proof goes too. The request went into the
+    /// old socket, or its proof would come back to it, so no answer is coming.
+    /// It has no attached interface yet, only the one its request left on.
+    /// Skipping it left a mail check sitting out its whole 30 s timeout when
+    /// iOS replaced the socket just after Hail was opened (22 Dec 2026).
+    ///
     /// TCP only. An RNode is a modem: the LoRa peer's link is bound to its own
     /// radio interface, not to our Bluetooth or Wi-Fi hop to the radio, so a
     /// reconnect there leaves the link perfectly alive.
@@ -4236,7 +4701,9 @@ extension ReticulumTransport {
         Task {
             var closed = 0
             for link in candidates {
-                guard await link.attachedInterfaceId == interfaceId else { continue }
+                var pinned = await link.attachedInterfaceId
+                if pinned == nil { pinned = await link.requestInterfaceId }
+                guard pinned == interfaceId else { continue }
                 await link.close(reason: .transportError)
                 closed += 1
             }
@@ -4248,7 +4715,7 @@ extension ReticulumTransport {
 
     /// Internal handler for received data (actor-isolated).
     public func handleReceivedData(data: Data, from interfaceId: String, signal: PacketRadioStats? = nil) {
-        let hexDump = data.prefix(30).map { String(format: "%02x", $0) }.joined()
+        let hexDump = data.prefix(30).logHex
         logger.debug("Packet received: \(data.count) bytes from interface \(interfaceId), raw: \(hexDump)...")
 
         // E8: IFAC validation — must happen before packet parsing
@@ -4260,13 +4727,8 @@ extension ReticulumTransport {
         // Parse the data into a packet
         do {
             let packet = try Packet(from: validatedData)
-            let destHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
-            let contextStr = packet.header.hasContext ? String(format: "0x%02x", packet.context) : "none"
-            logger.debug("Parsed: type=\(String(describing: packet.header.packetType)), destType=\(String(describing: packet.header.destinationType)), dest=\(destHex), context=\(contextStr), dataLen=\(packet.data.count)")
-
-            // Log pending links status for every packet
-            let pendingKeysHex = pendingLinks.keys.map { $0.prefix(8).map { String(format: "%02x", $0) }.joined() }
-            logger.debug("Current pendingLinks: \(self.pendingLinks.count), keys=\(pendingKeysHex)")
+            let destHex = packet.destination.prefix(8).logHex
+            logger.debug("Parsed: type=\(String(describing: packet.header.packetType)), destType=\(String(describing: packet.header.destinationType)), dest=\(destHex), context=\(packet.context), dataLen=\(packet.data.count)")
 
             Task {
                 await self.receive(packet: packet, from: interfaceId, signal: signal)

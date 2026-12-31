@@ -46,7 +46,7 @@ extension ReticulumTransport {
     ///   - packet: The LINKREQUEST packet
     ///   - interfaceId: Interface that received the packet
     public func forwardLinkRequest(_ packet: Packet, from interfaceId: String) async {
-        let destHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let destHex = packet.destination.prefix(8).logHex
 
         // Only forward HEADER_2 packets addressed to our transport identity
         guard packet.header.headerType == .header2,
@@ -66,7 +66,7 @@ extension ReticulumTransport {
         // The hashable part is hop-independent and transport-address-independent,
         // so the link_id is the same regardless of the transport chain.
         let linkId = computeLinkIdFromPacket(packet)
-        let linkIdHex = linkId.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let linkIdHex = linkId.prefix(8).logHex
 
         // Don't forward if we already have this link in the table
         guard linkTable[linkId] == nil else {
@@ -180,7 +180,7 @@ extension ReticulumTransport {
             countForward(bytes: forwardedRaw.count)
             // D12: Touch path table timestamp after successful forwarding
             await pathTable.touch(destinationHash: packet.destination)
-            let nextHopHex = pathEntry.nextHop?.prefix(8).map { String(format: "%02x", $0) }.joined() ?? "direct"
+            let nextHopHex = pathEntry.nextHop?.prefix(8).hexString ?? "direct"
             onDiagnostic?("[TRANSPORT] Forwarded LINKREQUEST link=\(linkIdHex) → \(outboundInterfaceId) nextHop=\(nextHopHex) hops=\(newHops)")
             transportExtLogger.info("Forwarded LINKREQUEST link=\(linkIdHex) dest=\(destHex) via=\(outboundInterfaceId) hops=\(newHops)")
         } catch {
@@ -204,7 +204,7 @@ extension ReticulumTransport {
     ///   - linkEntry: The link table entry for this link
     ///   - interfaceId: Interface that received the proof
     public func forwardLinkProof(_ packet: Packet, linkEntry: LinkTableEntry, from interfaceId: String) async {
-        let linkIdHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let linkIdHex = packet.destination.prefix(8).logHex
 
         // Proof should arrive from the outbound side (destination direction)
         guard interfaceId == linkEntry.outboundInterfaceId else {
@@ -242,7 +242,7 @@ extension ReticulumTransport {
         if let pathEntry = await pathTable.lookup(destinationHash: linkEntry.destinationHash),
            pathEntry.signingPublicKey.count == 32 {
             let linkId = packet.destination  // 16-byte link_id
-            let peerEncPubBytes = Data(packet.data[64..<96])  // peer encryption public key
+            let peerEncPubBytes = Data(packet.data.dropFirst(64).prefix(32))  // peer encryption public key
             let peerSigPubBytes = pathEntry.signingPublicKey   // destination's signing public key
 
             // Reconstruct signed_data: link_id + peer_pub_bytes + peer_sig_pub_bytes [+ signaling]
@@ -251,7 +251,7 @@ extension ReticulumTransport {
             signedData.append(peerEncPubBytes)
             signedData.append(peerSigPubBytes)
             if packet.data.count > proofMinLen {
-                signedData.append(Data(packet.data[96...]))  // signaling bytes
+                signedData.append(packet.data.dropFirst(96))  // signaling bytes
             }
 
             let signature = Data(packet.data.prefix(64))
@@ -323,7 +323,7 @@ extension ReticulumTransport {
     ///   - linkEntry: The link table entry for this link
     ///   - interfaceId: Interface that received the packet
     public func forwardLinkData(_ packet: Packet, linkEntry: LinkTableEntry, from interfaceId: String) async {
-        let linkIdHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let linkIdHex = packet.destination.prefix(8).logHex
 
         // B1: Python does `packet.hops += 1` globally (line 1319) BEFORE any checks.
         // All hop comparisons in Python use the post-incremented value.
@@ -397,7 +397,7 @@ extension ReticulumTransport {
     ///   - packet: DATA packet (HEADER_2 addressed to our transport)
     ///   - interfaceId: Interface that received the packet
     public func forwardDataPacket(_ packet: Packet, from interfaceId: String) async {
-        let destHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let destHex = packet.destination.prefix(8).logHex
 
         // Look up path to the actual destination
         guard let pathEntry = await pathTable.lookup(destinationHash: packet.destination) else {
@@ -458,7 +458,7 @@ extension ReticulumTransport {
     ///   - reverseEntry: The reverse table entry for routing
     ///   - interfaceId: Interface that received the proof
     public func forwardDataProof(_ packet: Packet, reverseEntry: ReverseTableEntry, from interfaceId: String) async {
-        let proofDestHex = packet.destination.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let proofDestHex = packet.destination.prefix(8).logHex
 
         // D10: Proof must arrive on the outbound interface (the direction data was forwarded)
         // Python reference: Transport.py line 2093
@@ -654,7 +654,7 @@ extension ReticulumTransport {
     func rewriteHopCount(rawPacket: Data, newHopCount: UInt8) -> Data {
         guard rawPacket.count >= 2 else { return rawPacket }
         var modified = rawPacket
-        modified[1] = newHopCount
+        modified[modified.startIndex + 1] = newHopCount
         return modified
     }
 

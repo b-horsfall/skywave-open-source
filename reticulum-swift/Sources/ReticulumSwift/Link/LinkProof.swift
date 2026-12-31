@@ -64,7 +64,7 @@ public struct LinkProof: Sendable {
         self.signature = Data(data.prefix(64))
 
         // Extract peer encryption public key (bytes 64-95)
-        let encPubkeyBytes = Data(data[64..<96])
+        let encPubkeyBytes = Data(data.dropFirst(64).prefix(32))
         do {
             self.peerEncryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
                 rawRepresentation: encPubkeyBytes

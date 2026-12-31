@@ -25,6 +25,30 @@ private func bleDiag(_ message: String) {
     bleDiagLogger.notice("[BLE_IF] \(message, privacy: .public)")
 }
 
+/// Where link-decision events go besides os_log. The host points this at its
+/// on-device diagnostic log, so a field run can show which link each side kept
+/// without a Mac on a cable. Kept to rare events (dual-dedup, receive legs,
+/// identity re-asserts, failed handshakes); per-fragment chatter stays in os_log.
+public enum BLEMeshDiagnostics {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var _sink: (@Sendable (String) -> Void)?
+
+    public static func setSink(_ sink: (@Sendable (String) -> Void)?) {
+        lock.lock(); _sink = sink; lock.unlock()
+    }
+
+    static func emit(_ message: String) {
+        lock.lock(); let sink = _sink; lock.unlock()
+        sink?("[BLE_MESH] \(message)")
+    }
+}
+
+/// A link decision: os_log plus the host's diagnostic log.
+private func bleEvent(_ message: String) {
+    bleDiag(message)
+    BLEMeshDiagnostics.emit(message)
+}
+
 // MARK: - BLE Interface
 
 /// BLE mesh parent interface that orchestrates peer discovery and lifecycle.
@@ -52,6 +76,12 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
     public let config: InterfaceConfig
     public private(set) var state: InterfaceState = .disconnected
 
+    /// Whole Reticulum packets carried since the interface came up, across
+    /// every peer, including ones that have since left. Shared with each
+    /// `BLEPeerInterface`; fragments, keepalives and the handshake are not
+    /// counted.
+    public nonisolated let traffic = InterfaceByteCounter()
+
     /// Whether `connect()` has brought the driver up and `disconnect()` has not
     /// taken it down again. Distinct from `state`, which additionally reflects
     /// whether any peer is currently reachable.
@@ -76,6 +106,9 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
     /// Backoff multipliers for addresses
     private var backoffMultipliers: [String: Int] = [:]
 
+    private let handshakeTimeout: TimeInterval
+    private let contentionTiming: LinkContention.Timing
+
     // MARK: - Background Tasks
 
     private var discoveryTask: Task<Void, Never>?
@@ -91,6 +124,10 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
 
     /// Called with peer identity hex when a peer is removed.
     private var onPeerRemoved: ((String) -> Void)?
+
+    /// Called with a peer interface's ID when a peer we already hold names
+    /// itself again, as it does when its app restarted.
+    private var onPeerReturned: (@Sendable (String) -> Void)?
 
     // MARK: - Delegate
 
@@ -111,6 +148,19 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
         driver: any BLEDriver,
         transportIdentity: Data
     ) {
+        self.init(config: config, driver: driver, transportIdentity: transportIdentity,
+                  handshakeTimeout: BLEMeshConstants.handshakeTimeout, contentionTiming: .init())
+    }
+
+    init(
+        config: InterfaceConfig,
+        driver: any BLEDriver,
+        transportIdentity: Data,
+        handshakeTimeout: TimeInterval,
+        contentionTiming: LinkContention.Timing
+    ) {
+        self.handshakeTimeout = handshakeTimeout
+        self.contentionTiming = contentionTiming
         precondition(transportIdentity.count == 16, "Transport identity must be 16 bytes")
         self.id = config.id
         self.config = config
@@ -127,10 +177,12 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
     /// Set peer lifecycle callbacks for Transport integration.
     public func setPeerCallbacks(
         onPeerAdded: @escaping @Sendable (BLEPeerInterface) -> Void,
-        onPeerRemoved: @escaping @Sendable (String) -> Void
+        onPeerRemoved: @escaping @Sendable (String) -> Void,
+        onPeerReturned: (@Sendable (String) -> Void)? = nil
     ) {
         self.onPeerAdded = onPeerAdded
         self.onPeerRemoved = onPeerRemoved
+        self.onPeerReturned = onPeerReturned
     }
 
     // MARK: - Connect
@@ -139,6 +191,7 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
         guard state != .connected else { return }
 
         bleDiag("connect() starting for id=\(id)")
+        if state == .disconnected { traffic.reset() }
         state = .connecting
         delegateRef?.delegate?.interface(id: id, didChangeState: .connecting)
 
@@ -303,7 +356,10 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
             return
         }
 
-        // Check capacity
+        // Check capacity. The weakest peer gives up its place only once the new
+        // one has finished its handshake, so a device that never does can't cost
+        // us a working peer.
+        var evictionCandidate: String?
         if peers.count >= BLEMeshConstants.maxConnections {
             // Try eviction: find weakest peer, evict if new peer is significantly better
             // No ranked peer means nothing here can be justified as the
@@ -318,8 +374,7 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
             let newRssiNorm = min(1.0, max(0.0, (Double(discovered.rssi) + 100.0) / 60.0))
 
             guard newRssiNorm > weakRssiNorm + BLEMeshConstants.evictionMargin else { return }
-            logger.info("Evicting peer \(weakestKey.prefix(8), privacy: .public) for stronger peer at \(address, privacy: .public)")
-            await removePeer(identityHex: weakestKey)
+            evictionCandidate = weakestKey
         }
 
         // Connect
@@ -329,10 +384,22 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
             bleDiag("Connected to \(address.prefix(8)), performing handshake...")
             let identityHex = try await performCentralHandshake(connection: connection)
             bleDiag("Handshake complete, identity=\(identityHex.prefix(8))")
+            if peers[identityHex] == nil, peers.count >= BLEMeshConstants.maxConnections {
+                guard let evictionCandidate, peers[evictionCandidate] != nil else {
+                    connection.close()
+                    await driver.disconnect(address: address)
+                    return
+                }
+                logger.info("Evicting peer \(evictionCandidate.prefix(8), privacy: .public) for stronger peer at \(address, privacy: .public)")
+                await removePeer(identityHex: evictionCandidate)
+            }
             await addPeer(identityHex: identityHex, connection: connection, isOutgoing: true)
         } catch {
             bleDiag("Connection to \(address.prefix(8)) failed: \(error)")
             applyBackoff(address: address)
+            // Drop the link too, or a device that connects and then says
+            // nothing keeps one of the phone's few connections.
+            await driver.disconnect(address: address)
         }
     }
 
@@ -358,27 +425,28 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
         let address = connection.address
         bleDiag("handleIncomingConnection from \(address.prefix(8))")
 
-        // Skip if already connected at this address
-        if addressToIdentity[address] != nil {
-            bleDiag("Already connected at \(address.prefix(8)), closing")
-            connection.close()
-            return
-        }
-
-        // Check capacity
-        guard peers.count < BLEMeshConstants.maxConnections else {
-            bleDiag("At max connections (\(BLEMeshConstants.maxConnections)), closing incoming")
-            connection.close()
-            return
-        }
+        // No address-only early return here. The incoming link's address is the
+        // remote *central's* identifier, which is unrelated to the identifier we
+        // hold for the remote as a peripheral, and an address match says nothing
+        // about which link the remote will send on. Every incoming link goes
+        // through the handshake so identity dedup in `addPeer` decides (#117).
 
         // Peripheral handshake: wait for central to write its identity
         do {
             let identityHex = try await performPeripheralHandshake(connection: connection)
             bleDiag("Incoming handshake success, identity=\(identityHex.prefix(8))")
+
+            // Capacity applies to new peers only; a second link from a known peer
+            // is a duplicate for dedup, not a new connection.
+            guard peers[identityHex] != nil || peers.count < BLEMeshConstants.maxConnections else {
+                bleDiag("At max connections (\(BLEMeshConstants.maxConnections)), closing incoming")
+                connection.close()
+                return
+            }
+
             await addPeer(identityHex: identityHex, connection: connection, isOutgoing: false)
         } catch {
-            bleDiag("Incoming handshake failed from \(address.prefix(8)): \(error)")
+            bleEvent("Incoming handshake failed from \(address.prefix(8)): \(error)")
             connection.close()
         }
     }
@@ -399,6 +467,17 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
 
     private func handleDisconnection(address: String) async {
         guard let identityHex = addressToIdentity[address] else { return }
+        if let peer = peers[identityHex], await peer.takeOverIfPrimaryLost(address: address) {
+            addressToIdentity.removeValue(forKey: address)
+            bleEvent("Lost \(address.prefix(8)); another link still reaches \(identityHex.prefix(8))")
+            return
+        }
+        if let peer = peers[identityHex], await peer.primaryAddress != address {
+            // Only a duplicate receive-only link went away; the peer stays up.
+            addressToIdentity.removeValue(forKey: address)
+            await peer.receiveLegLost(address: address)
+            return
+        }
         logger.info("Connection lost to \(identityHex.prefix(8), privacy: .public) at \(address, privacy: .public)")
         await removePeer(identityHex: identityHex)
         applyBackoff(address: address)
@@ -419,8 +498,13 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
         }
     }
 
-    private func cleanupExpired() {
+    func cleanupExpired() async {
         let now = Date()
+
+        for (identityHex, peer) in peers {
+            let dropped = await peer.dropStaleFragments()
+            if dropped > 0 { bleDiag("Dropped \(dropped) unfinished packet(s) from \(identityHex.prefix(8))") }
+        }
 
         // Periodic status dump
         bleDiag("STATUS: state=\(state), peers=\(peers.count)/\(BLEMeshConstants.maxConnections), addressMap=\(addressToIdentity.count), blacklist=\(blacklist.count)")
@@ -432,10 +516,15 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
         }
 
         // Expire blacklist entries
+        var expired = false
         for (address, expiry) in blacklist where now >= expiry {
             blacklist.removeValue(forKey: address)
             backoffMultipliers.removeValue(forKey: address)
+            expired = true
         }
+        // A scan reports each device once, so a peer we backed off from is only
+        // offered again by a new scan.
+        if expired, running { try? await driver.startScanning() }
     }
 
     // MARK: - Task 5: Zombie Detection
@@ -475,7 +564,7 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
     /// Central-side handshake: read remote identity, write ours.
     private func performCentralHandshake(connection: any BLEPeerConnection) async throws -> String {
         // Read remote identity
-        let remoteIdentity = try await withTimeout(seconds: BLEMeshConstants.handshakeTimeout) {
+        let remoteIdentity = try await withTimeout(seconds: handshakeTimeout) {
             try await connection.readIdentity()
         }
 
@@ -500,10 +589,10 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
     private func performPeripheralHandshake(connection: any BLEPeerConnection) async throws -> String {
         bleDiag("performPeripheralHandshake: waiting for identity from \(connection.address.prefix(8))")
         // Wait for the central to write its 16-byte identity to our RX characteristic
-        let remoteIdentity = try await withTimeout(seconds: BLEMeshConstants.handshakeTimeout) {
+        let remoteIdentity = try await withTimeout(seconds: handshakeTimeout) {
             for await fragment in connection.receivedFragments {
                 bleDiag("peripheralHandshake: received fragment \(fragment.count) bytes from \(connection.address.prefix(8)): \(fragment.prefix(32).map { String(format: "%02x", $0) }.joined())")
-                if fragment.count == 16 {
+                if fragment.count == 16, !BLEFragmenter.isLastPiece(fragment) {
                     return fragment
                 }
                 bleDiag("peripheralHandshake: fragment not 16 bytes, skipping")
@@ -527,6 +616,17 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
 
     // MARK: - Peer Management
 
+    /// Dual-dedup tie-break both devices agree on without talking: the device
+    /// with the lower 16-byte transport identity keeps its outgoing (central)
+    /// link, and the other keeps its incoming link, so both send on the same
+    /// physical connection. iOS hides Bluetooth addresses, so Columba's
+    /// MAC-sort rule isn't available here; identity is the stable shared value.
+    /// Lowercase hex of equal length sorts like the bytes.
+    static func keepsOutgoingLink(localIdentity: Data, remoteIdentityHex: String) -> Bool {
+        let localHex = localIdentity.map { String(format: "%02x", $0) }.joined()
+        return localHex < remoteIdentityHex.lowercased()
+    }
+
     private func addPeer(
         identityHex: String,
         connection: any BLEPeerConnection,
@@ -540,35 +640,87 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
                 // Healthy existing connection — check for dual-connection dedup
                 let existingIsOutgoing = await existingPeer.isOutgoing
                 if existingIsOutgoing != isOutgoing {
-                    // Dual connection: same identity connected as both central and peripheral.
-                    // Keep the outgoing (central-initiated) connection — it's further along
-                    // with service discovery. Both sides follow this rule for determinism.
-                    if existingIsOutgoing {
-                        logger.info("Dual-dedup: keeping existing outgoing for \(identityHex.prefix(8), privacy: .public)")
-                        connection.close()
+                    // Dual connection: both devices connected as central at once, so
+                    // each holds two links to the other. Both sides must send on the
+                    // SAME physical link. "Always keep outgoing" broke that: each side
+                    // kept its own central link and sent on the one the other side had
+                    // dropped, leaving the peer row Connected with nothing received
+                    // (#117). Tie-break on identity instead, which both sides know: the
+                    // device with the lower transport identity is the central.
+                    let keepOutgoing = Self.keepsOutgoingLink(
+                        localIdentity: transportIdentity,
+                        remoteIdentityHex: identityHex
+                    )
+                    let newIsWinner = (isOutgoing == keepOutgoing)
+                    if !newIsWinner {
+                        bleEvent("Dual-dedup: keeping existing \(existingIsOutgoing ? "outgoing" : "incoming") for \(identityHex.prefix(8)) (new \(isOutgoing ? "outgoing" : "incoming") at \(connection.address.prefix(8)) loses)")
+                        if isOutgoing {
+                            // Our own central link: cancelling it really drops it.
+                            connection.close()
+                        } else {
+                            // The remote's central link: we can't drop it from here,
+                            // so keep listening in case the remote sends on it.
+                            addressToIdentity[connection.address] = identityHex
+                            await existingPeer.attachReceiveLeg(connection)
+                            // A fresh incoming link from a peer we already reach
+                            // as central usually means its app restarted and has
+                            // no record of our link, which is the one we're
+                            // keeping. Tell it who we are on that link.
+                            bleEvent("Re-asserting identity to \(identityHex.prefix(8)) on kept outgoing link")
+                            await existingPeer.reassertIdentity(transportIdentity)
+                            onPeerReturned?(existingPeer.id)
+                        }
+                        return
+                    }
+                    // The tie-break names the link to end up on, but the identity
+                    // on the new one is only a claim. Serve both, and switch when
+                    // the old one falls quiet, as it does when a real peer applies
+                    // the same tie-break (#291).
+                    bleEvent("Dual-dedup: \(isOutgoing ? "outgoing" : "incoming") at \(connection.address.prefix(8)) contends for \(identityHex.prefix(8))")
+                    addressToIdentity[connection.address] = identityHex
+                    await existingPeer.beginContention(with: connection, isOutgoing: isOutgoing)
+                    // If the peer's app restarted, it has no record of our old
+                    // link; naming ourselves lets it hear what we send there.
+                    await existingPeer.reassertIdentity(transportIdentity)
+                    if !isOutgoing { onPeerReturned?(existingPeer.id) }
+                    return
+                } else {
+                    let existingAddress = await existingPeer.primaryAddress
+                    if !isOutgoing && existingAddress != connection.address {
+                        // A second incoming link from the same peer on a new
+                        // central: the remote restarted and opened a fresh link.
+                        // Its old central is gone or abandoned, and iOS can take
+                        // tens of seconds to tell us, so sending on it leaves the
+                        // remote deaf (#117, Day-relaunch case). But anyone can
+                        // claim the identity, so send on both, and move to the
+                        // newer link once the old one proves silent (#291).
+                        bleEvent("Newer incoming link from \(identityHex.prefix(8)) at \(connection.address.prefix(8)) contends with \(existingAddress.prefix(8))")
+                        addressToIdentity[connection.address] = identityHex
+                        await existingPeer.beginContention(with: connection, isOutgoing: isOutgoing)
+                        onPeerReturned?(existingPeer.id)
                         return
                     } else {
-                        logger.info("Dual-dedup: replacing incoming with outgoing for \(identityHex.prefix(8), privacy: .public)")
-                        // Fall through to hot-swap
+                        // Same direction, healthy — reject duplicate
+                        logger.debug("Rejecting duplicate \(isOutgoing ? "outgoing" : "incoming", privacy: .public) for \(identityHex.prefix(8), privacy: .public)")
+                        connection.close()
+                        return
                     }
-                } else {
-                    // Same direction, healthy — reject duplicate
-                    logger.debug("Rejecting duplicate \(isOutgoing ? "outgoing" : "incoming", privacy: .public) for \(identityHex.prefix(8), privacy: .public)")
-                    connection.close()
-                    return
                 }
             }
 
-            // Hot-swap: stale, dead, or dual-dedup replacement
+            // Hot-swap: stale or dead
+            defer { onPeerReturned?(existingPeer.id) }
             if existingState == .connected && isStale {
                 logger.info("MAC rotation: hot-swapping stale connection for \(identityHex.prefix(8), privacy: .public)")
             } else if existingState != .connected {
                 logger.info("Replacing dead connection for \(identityHex.prefix(8), privacy: .public)")
             }
 
-            // Update address mapping
-            let oldAddress = addressToIdentity.first { $0.value == identityHex }?.key
-            if let oldAddress { addressToIdentity.removeValue(forKey: oldAddress) }
+            // Update address mapping (drops any receive-leg address too; the
+            // hot-swap below drops the leg itself when it isn't the new primary)
+            for (addr, ident) in addressToIdentity where ident == identityHex {
+                addressToIdentity.removeValue(forKey: addr)
+            }
             addressToIdentity[connection.address] = identityHex
 
             // Hot-swap preserves the peer's registration with Transport
@@ -582,7 +734,10 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
             parentId: id,
             peerIdentityHex: identityHex,
             connection: connection,
-            isOutgoing: isOutgoing
+            isOutgoing: isOutgoing,
+            traffic: traffic,
+            contentionTiming: contentionTiming,
+            localIdentity: transportIdentity
         )
 
         await peer.setOnDetach { [weak self] identityHex in
@@ -591,6 +746,9 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
                 await self.removePeer(identityHex: identityHex)
             }
         }
+
+        let peerId = peer.id
+        await peer.setOnNamedAgain { [onPeerReturned] in onPeerReturned?(peerId) }
 
         peers[identityHex] = peer
         recomputeState()
@@ -607,9 +765,8 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
     private func removePeer(identityHex: String) async {
         guard let peer = peers.removeValue(forKey: identityHex) else { return }
 
-        // Remove address mapping
-        let address = addressToIdentity.first { $0.value == identityHex }?.key
-        if let address = address {
+        // Remove address mappings (primary link and any receive-only leg)
+        for (address, ident) in addressToIdentity where ident == identityHex {
             addressToIdentity.removeValue(forKey: address)
         }
 
@@ -673,6 +830,7 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
         var infos: [BLEConnectionInfo] = []
         for (identityHex, peer) in peers {
             let rssi = await peer.rssi
+            let rssiAt = await peer.rssiAt
             let lastActivity = await peer.lastActivity
             let connectedAt = await peer.connectedAt
             let bytesSent = await peer.bytesSent
@@ -686,6 +844,7 @@ public actor BLEInterface: @preconcurrency NetworkInterface {
                 identityHash: identityHex,
                 isOutgoing: isOutgoing,
                 rssi: rssi,
+                rssiAt: rssiAt,
                 mtu: mtu,
                 connectedAt: connectedAt,
                 lastActivity: lastActivity,

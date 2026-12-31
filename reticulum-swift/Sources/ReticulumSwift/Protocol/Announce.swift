@@ -156,7 +156,19 @@ public struct Announce: Sendable {
 
         let publicKeys = identity.publicKeys
         let nameHash = destination.nameHash  // 10 bytes = full_hash(full_name)[:10]
-        let effectiveAppData = appData ?? destination.appData ?? Data()
+        var effectiveAppData = appData ?? destination.appData ?? Data()
+
+        // RNS 1.6 stamped announce: append `0xC1 | flags | stamp(14) | cost_frac | cost_int`
+        // (Destination.py `_announce`). Link cost 0: we do not require stamped link requests.
+        // First announce of a new destination goes out unstamped while the stamp is generated.
+        if Stamps.stampAnnounces, destination.destinationType == .single,
+           let stamp = Stamps.destinationStamp(
+               material: Stamps.destinationMaterial(hash: destination.hash, publicKeys: publicKeys, nameHash: nameHash),
+               destinationHash: destination.hash) {
+            effectiveAppData.append(contentsOf: [ParsedAnnounce.extPayloadMarker, 0x00])
+            effectiveAppData.append(stamp)
+            effectiveAppData.append(contentsOf: [0x00, 0x00])
+        }
 
         // Build signed data: dest_hash || public_keys || name_hash || random_hash [|| ratchet] [|| app_data]
         var signedData = Data()

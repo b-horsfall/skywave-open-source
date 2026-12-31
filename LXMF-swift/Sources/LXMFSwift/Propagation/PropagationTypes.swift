@@ -15,6 +15,7 @@
 //
 
 import Foundation
+import ReticulumSwift
 
 // MARK: - Propagation State
 
@@ -111,16 +112,21 @@ public struct PropagationNodeInfo: Sendable {
     public let perSyncLimit: Int
 
     /// Stamp cost required for message submission (0 = no stamp required).
-    public let stampCost: Int
+    /// Fractional since LXMF 1.3 (element [7], else [5][0]).
+    public let stampCost: Double
 
     /// Stamp flexibility (acceptable variance in stamp difficulty).
-    public let stampFlexibility: Int
+    public let stampFlexibility: Double
 
     /// Display name from metadata dict (element [6], key PN_META_NAME = 0x01).
     public let displayName: String?
 
+    /// The node's LXMF version (metadata `PN_META_VERSION`, 0x00), when stated.
+    public var version: String? = nil
+
     /// Python LXMF constant: key for propagation node name in metadata dict.
     private static let PN_META_NAME: UInt64 = 0x01
+    private static let PN_META_VERSION: UInt64 = 0x00
 
     /// Parse propagation node info from announce appData.
     ///
@@ -158,45 +164,51 @@ public struct PropagationNodeInfo: Sendable {
         }
 
         // Parse optional fields with defaults
+        // lxmd reads both limits from its config with `as_float`, so a stock
+        // node announces them as msgpack floats (25000.0, 256.0). Reading
+        // only integers dropped every real node to the 1000 KB default.
+        // Capped at 1 TB: the number comes off the network, and readers
+        // multiply it by 1,000 to get bytes.
+        let maxAnnouncedLimit = 1_000_000_000.0
         let perTransferLimit: Int
-        if elements.count > 3, case .uint(let l) = elements[3] {
-            perTransferLimit = Int(l)
-        } else if elements.count > 3, case .int(let l) = elements[3] {
-            perTransferLimit = Int(l)
+        if elements.count > 3, let l = LXMRouter.number(elements[3]), l.isFinite, l >= 0 {
+            perTransferLimit = Int(min(l, maxAnnouncedLimit))
         } else {
             perTransferLimit = PropagationConstants.DEFAULT_PER_TRANSFER_LIMIT
         }
 
         let perSyncLimit: Int
-        if elements.count > 4, case .uint(let l) = elements[4] {
-            perSyncLimit = Int(l)
-        } else if elements.count > 4, case .int(let l) = elements[4] {
-            perSyncLimit = Int(l)
+        if elements.count > 4, let l = LXMRouter.number(elements[4]), l.isFinite, l >= 0 {
+            perSyncLimit = Int(min(l, maxAnnouncedLimit))
         } else {
             perSyncLimit = PropagationConstants.DEFAULT_PER_SYNC_LIMIT
         }
 
-        // Element [5] is now a list: [stamp_cost, stamp_cost_flexibility, peering_cost]
-        // (Previously was a single int in older LXMF versions)
-        let stampCost: Int
-        let stampFlexibility: Int
-        if elements.count > 5, case .array(let stampArray) = elements[5] {
-            if stampArray.count > 0, case .uint(let c) = stampArray[0] { stampCost = Int(c) }
-            else if stampArray.count > 0, case .int(let c) = stampArray[0] { stampCost = Int(c) }
-            else { stampCost = 0 }
-            if stampArray.count > 1, case .uint(let f) = stampArray[1] { stampFlexibility = Int(f) }
-            else if stampArray.count > 1, case .int(let f) = stampArray[1] { stampFlexibility = Int(f) }
-            else { stampFlexibility = 0 }
-        } else if elements.count > 5, case .uint(let c) = elements[5] {
-            stampCost = Int(c)
-            stampFlexibility = 0
-        } else if elements.count > 5, case .int(let c) = elements[5] {
-            stampCost = Int(c)
-            stampFlexibility = 0
-        } else {
-            stampCost = 0
-            stampFlexibility = 0
+        // Element [5]: [stamp_cost, flexibility, peering_cost], whole numbers
+        // (ceil) since LXMF 1.3; a bare number in older nodes. Element [7], when
+        // present, carries the same three as real fractional costs and wins
+        // (LXMF.py `pn_stamp_cost_from_app_data`). Python's
+        // `pn_announce_data_is_valid` refuses the whole announce when [7] is
+        // present but not three numbers, and so does this.
+        let number = LXMRouter.number
+        var stampCost = 0.0
+        var stampFlexibility = 0.0
+        if elements.count > 5, case .array(let costs) = elements[5] {
+            stampCost = costs.count > 0 ? number(costs[0]) ?? 0 : 0
+            stampFlexibility = costs.count > 1 ? number(costs[1]) ?? 0 : 0
+        } else if elements.count > 5, let c = number(elements[5]) {
+            stampCost = c
         }
+        if elements.count > 7 {
+            guard case .array(let real) = elements[7], real.count >= 3,
+                  let c = number(real[0]), let f = number(real[1]), number(real[2]) != nil else {
+                return nil
+            }
+            stampCost = c
+            stampFlexibility = f
+        }
+        // Python clamps to [0, STAMP_COST_CAP] (`get_outbound_propagation_cost`).
+        stampCost = Stamps.quantizeCost(min(max(stampCost, 0), Stamps.costCap))
 
         // Element [6] is metadata dict containing {PN_META_NAME: name_bytes}
         let displayName: String?
@@ -218,7 +230,16 @@ public struct PropagationNodeInfo: Sendable {
             displayName = nil
         }
 
-        return PropagationNodeInfo(
+        var version: String?
+        if elements.count > 6, case .map(let metadata) = elements[6] {
+            switch metadata[LXMFMessagePackValue.uint(PN_META_VERSION)] {
+            case .string(let s): version = s
+            case .binary(let d): version = String(data: d, encoding: .utf8)
+            default: version = nil
+            }
+        }
+
+        var info = PropagationNodeInfo(
             enabled: enabled,
             timebase: timebase,
             isPropagationNode: isPropNode,
@@ -228,5 +249,7 @@ public struct PropagationNodeInfo: Sendable {
             stampFlexibility: stampFlexibility,
             displayName: displayName
         )
+        info.version = version
+        return info
     }
 }

@@ -88,6 +88,21 @@ public actor PathTable {
     /// announce for up to the full expiry.
     private var restoredKeys: Set<Data> = []
 
+    // MARK: - Waiting to be saved
+
+    /// Destinations whose row no longer matches `paths`.
+    private var unsaved: Set<Data> = []
+
+    /// Writes `unsaved` shortly after the first change in it.
+    private var saveTask: Task<Void, Never>?
+
+    /// Set once the migrations have run, before which rows can't be written.
+    private var schemaIsCurrent = false
+
+    /// How long a change waits for others to join it, and how many may wait.
+    private static let saveDelay: TimeInterval = 2
+    private static let maxUnsaved = 500
+
     // MARK: - Event Stream
 
     /// Continuation for emitting path updates
@@ -166,10 +181,10 @@ public actor PathTable {
                 throw PathTableError.databaseError("Failed to create table: \(error)")
             }
 
-            // One write per accepted announce, so not an fsync per write:
-            // WAL with NORMAL sync is durable across an app kill, which is the
-            // only crash an iOS process meets, and a lost last write costs one
-            // route that the next announce restores.
+            // No fsync per write: WAL with NORMAL sync is durable across an app
+            // kill, which is the only crash an iOS process meets. A kill does
+            // lose what `flush()` hadn't written yet, a couple of seconds of
+            // routes that the next announces restore.
             sqlite3_exec(db, "PRAGMA journal_mode=WAL", nil, nil, nil)
             sqlite3_exec(db, "PRAGMA synchronous=NORMAL", nil, nil, nil)
 
@@ -185,6 +200,9 @@ public actor PathTable {
 
     deinit {
         if let db = db {
+            if !unsaved.isEmpty, schemaIsCurrent {
+                _ = Self.write(unsaved, from: paths, to: db)
+            }
             sqlite3_close(db)
         }
     }
@@ -227,16 +245,49 @@ public actor PathTable {
         restoredKeys.remove(destinationHash)
     }
 
+    // MARK: - Better Interface
+
+    /// Whether the app ranks interface `a` above `b`. False without a ranking.
+    func outranks(_ a: String, _ b: String) -> Bool {
+        guard let rank = interfacePriority else { return false }
+        return rank(a) < rank(b)
+    }
+
+    /// Move a route to a better interface that carried the same announce.
+    ///
+    /// One announce goes out on every interface, so a peer in reach of two is
+    /// heard twice. Only the first copy used to count, and when that was
+    /// Bluetooth a phone kept using it with Wi-Fi up. Needs a ranking, so
+    /// without one this never applies, as in Python.
+    ///
+    /// Not saved: peer interfaces get new ids on the next run anyway.
+    func adoptBetterCopy(of announceData: Data, for destination: Data, interfaceId: String,
+                         hopCount: UInt8, nextHop: Data?) -> Bool {
+        guard let old = paths[destination], !old.isExpired, old.announceData == announceData,
+              hopCount <= old.hopCount, outranks(interfaceId, old.interfaceId) else { return false }
+        let moved = PathEntry(
+            destinationHash: destination, publicKeys: old.publicKeys, interfaceId: interfaceId,
+            hopCount: hopCount, timestamp: old.timestamp, expires: old.expires,
+            randomBlob: old.randomBlob, randomBlobs: old.randomBlobs, ratchet: old.ratchet, appData: old.appData,
+            nextHop: nextHop, announceData: old.announceData)
+        paths[destination] = moved
+        restoredKeys.remove(destination)
+        pathStates[destination] = TransportConstants.PATH_STATE_UNKNOWN
+        pathUpdateContinuation?.yield(moved)
+        return true
+    }
+
     // MARK: - Record (Python 5-path decision tree)
 
     /// Record a path entry using Python-compatible acceptance logic.
     ///
     /// Implements the 5-path decision tree from Python Transport.py:1614-1686:
     ///
-    /// 1. **Unknown destination** → accept
+    /// 1. **Unknown destination, or its path has expired** → accept
     /// 2. **Equal/better hops + new blob + fresher timestamp** → accept
-    /// 3. **Worse hops + expired path + new blob** → accept
+    /// 3. *(Worse hops + expired path + new blob: covered by 1)*
     /// 4. **Worse hops + not expired + fresher emission + new blob** → accept
+    ///    (over a direct link that is up, only the contents: `keepingDirectRoute`)
     /// 5. **Same emission + unresponsive path** → accept
     ///
     /// On accept: merges blob lists (cap at MAX_RANDOM_BLOBS), resets path state.
@@ -262,21 +313,68 @@ public actor PathTable {
         interfacePriority = rank
     }
 
+    /// The per-peer links that are up, kept current by the transport.
+    nonisolated let directLinks = DirectLinks()
+
+    /// A fresher announce that came through a relay, when this device has a
+    /// link straight to the peer: what it says is new, but the direct route
+    /// stays. Nil when there is no such link.
+    ///
+    /// Upstream takes the relay's route. That is right on a network where a
+    /// peer announces everywhere at once, because then both copies carry the
+    /// same blob. A peer joining several devices announces to each of them
+    /// separately (#259), so the last one's relayed copy looked newer and sent
+    /// files through a third device, with the direct link standing idle.
+    private func keepingDirectRoute(_ existing: PathEntry, _ entry: PathEntry) -> PathEntry? {
+        guard existing.hopCount == 1, directLinks.contains(existing.interfaceId),
+              !restoredKeys.contains(existing.destinationHash),
+              pathStates[existing.destinationHash] != TransportConstants.PATH_STATE_UNRESPONSIVE
+        else { return nil }
+        return PathEntry(
+            destinationHash: entry.destinationHash,
+            publicKeys: entry.publicKeys,
+            interfaceId: existing.interfaceId,
+            hopCount: existing.hopCount,
+            timestamp: existing.timestamp,
+            expires: existing.expires,
+            randomBlob: entry.randomBlob,
+            ratchet: entry.ratchet,
+            appData: entry.appData,
+            nextHop: existing.nextHop,
+            announceData: entry.announceData
+        )
+    }
+
+    /// A peer that joins announces to this device and to a relay a moment
+    /// apart, and the emission time only counts seconds. If the relayed copy
+    /// lands first, the direct one looks no newer, and would be refused until
+    /// the next announce. Over a direct link that is up it may be a few seconds
+    /// older. Not more, or an old recording could take the route.
+    private func isLateDirect(_ entry: PathEntry, over existing: PathEntry, emitted: UInt64) -> Bool {
+        entry.hopCount == 1 && existing.hopCount > 1
+            && directLinks.contains(entry.interfaceId)
+            && emitted + 5 >= existing.latestEmissionTimestamp
+    }
+
     @discardableResult
     public func record(entry: PathEntry) -> Bool {
         let key = entry.destinationHash
-        let keyHex = key.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let keyHex = key.prefix(8).logHex
         let newBlob = entry.randomBlob
         let announceEmitted = PathEntry.emissionTimestamp(from: newBlob)
 
-        guard let existing = paths[key] else {
+        // An expired entry counts as unknown, whatever this announce's age. A
+        // hub answering a path request sends the announce it holds, often the
+        // one behind the route that just failed; Python takes it because its
+        // table has dropped the route by then. Here the entry stays, for the
+        // keys `recall` reads, so it must not stand in the way.
+        guard let existing = paths[key], !existing.isExpired else {
             // Path 1: Unknown destination → accept
             paths[key] = entry
             restoredKeys.remove(key)
             pathStates[key] = TransportConstants.PATH_STATE_UNKNOWN
-            saveToDatabase(entry)
-            let nextHopStr = entry.nextHop?.prefix(8).map { String(format: "%02x", $0) }.joined() ?? "nil"
-            logger.info("Recorded NEW path to \(keyHex), hops=\(entry.hopCount), nextHop=\(nextHopStr)")
+            needsSaving(key)
+            logger.info("Recorded NEW path to \(keyHex), hops=\(entry.hopCount), nextHop=\(entry.nextHop?.prefix(8).logHex.description ?? "nil")")
             pathUpdateContinuation?.yield(entry)
             return true
         }
@@ -287,14 +385,14 @@ public actor PathTable {
 
         if entry.hopCount <= existing.hopCount {
             // Path 2: Equal or better hops + new blob + fresher timestamp
-            if isNewBlob && announceEmitted > pathTimebase {
+            if isNewBlob && (announceEmitted > pathTimebase
+                || isLateDirect(entry, over: existing, emitted: announceEmitted)) {
                 // Priority hold: at EQUAL hops, a live responsive path on a
                 // preferred interface is not displaced by a less-preferred
                 // one. See `interfacePriority`.
                 if entry.hopCount == existing.hopCount,
                    let rank = interfacePriority,
                    !restoredKeys.contains(key),
-                   Date() < existing.expires,
                    pathStates[key] != TransportConstants.PATH_STATE_UNRESPONSIVE,
                    rank(entry.interfaceId) > rank(existing.interfaceId) {
                     logger.info("Held \(keyHex): \(existing.interfaceId) outranks \(entry.interfaceId) at \(entry.hopCount) hops")
@@ -307,7 +405,7 @@ public actor PathTable {
                 updated.pathState = TransportConstants.PATH_STATE_UNKNOWN
                 paths[key] = updated
                 restoredKeys.remove(key)
-                saveToDatabase(updated)
+                needsSaving(key)
                 logger.info("Updated \(keyHex): equal/better hops (\(entry.hopCount) <= \(existing.hopCount)), fresh emit")
                 pathUpdateContinuation?.yield(updated)
                 return true
@@ -317,30 +415,11 @@ public actor PathTable {
         }
 
         // Worse hops (entry.hopCount > existing.hopCount)
-        let now = Date()
-
-        // Path 3: Expired path + new blob
-        if now >= existing.expires {
-            if isNewBlob {
-                markPathUnknownState(key)
-                let merged = mergeBlobs(existing: existingBlobs, new: newBlob)
-                var updated = entry
-                updated.randomBlobs = merged
-                updated.pathState = TransportConstants.PATH_STATE_UNKNOWN
-                paths[key] = updated
-                restoredKeys.remove(key)
-                saveToDatabase(updated)
-                logger.info("Updated \(keyHex): expired path replaced, hops=\(entry.hopCount)")
-                pathUpdateContinuation?.yield(updated)
-                return true
-            }
-            logger.debug("Ignored \(keyHex): expired path but duplicate blob")
-            return false
-        }
 
         // Path 4: Not expired + fresher emission + new blob
         if announceEmitted > pathTimebase {
             if isNewBlob {
+                let entry = keepingDirectRoute(existing, entry) ?? entry
                 markPathUnknownState(key)
                 let merged = mergeBlobs(existing: existingBlobs, new: newBlob)
                 var updated = entry
@@ -348,7 +427,7 @@ public actor PathTable {
                 updated.pathState = TransportConstants.PATH_STATE_UNKNOWN
                 paths[key] = updated
                 restoredKeys.remove(key)
-                saveToDatabase(updated)
+                needsSaving(key)
                 logger.info("Updated \(keyHex): fresher emission with worse hops (\(entry.hopCount) > \(existing.hopCount))")
                 pathUpdateContinuation?.yield(updated)
                 return true
@@ -365,7 +444,7 @@ public actor PathTable {
             paths[key] = updated
             restoredKeys.remove(key)
             pathStates[key] = TransportConstants.PATH_STATE_UNKNOWN
-            saveToDatabase(updated)
+            needsSaving(key)
             logger.info("Updated \(keyHex): same emission but path was unresponsive")
             pathUpdateContinuation?.yield(updated)
             return true
@@ -471,8 +550,10 @@ public actor PathTable {
         sqlite3_exec(db, createSQL, nil, nil, nil)
 
         // Re-insert with wrapped blobs
+        // announce_data comes before the rows do: `write` fills it in.
+        migrateAnnounceDataColumn()
+        var migrated: [Data: PathEntry] = [:]
         for row in oldRows {
-            _ = Self.encodeRandomBlobs([row.randomBlob])
             let entry = PathEntry(
                 destinationHash: row.destHash,
                 publicKeys: row.pubKeys,
@@ -485,8 +566,9 @@ public actor PathTable {
                 appData: row.appData,
                 nextHop: row.nextHop
             )
-            saveToDatabase(entry)
+            migrated[row.destHash] = entry
         }
+        _ = Self.write(migrated.keys, from: migrated, to: db)
         logger.info("Migration complete, \(oldRows.count) rows migrated")
     }
 
@@ -514,7 +596,7 @@ public actor PathTable {
 
     /// Encode random blobs array as JSON string for storage.
     private static func encodeRandomBlobs(_ blobs: [Data]) -> String {
-        let hexArray = blobs.map { $0.map { String(format: "%02x", $0) }.joined() }
+        let hexArray = blobs.map(\.hexString)
         guard let jsonData = try? JSONSerialization.data(withJSONObject: hexArray),
               let jsonString = String(data: jsonData, encoding: .utf8) else {
             return "[]"
@@ -564,11 +646,21 @@ public actor PathTable {
             persistedLoadCount = 0
             return 0
         }
-        migrateRandomBlobColumn()
-        migrateAnnounceDataColumn()
+        migrate()
+        // A path dropped before the load must not come back with it.
+        flush()
         let count = loadFromDatabase()
+        // The expired rows it came across.
+        flush()
         persistedLoadCount = count
         return count
+    }
+
+    private func migrate() {
+        guard db != nil, !schemaIsCurrent else { return }
+        migrateRandomBlobColumn()
+        migrateAnnounceDataColumn()
+        schemaIsCurrent = true
     }
 
     /// Returns how many entries were adopted.
@@ -666,100 +758,138 @@ public actor PathTable {
             }
         }
 
-        // Nothing else deletes expired rows on a node that does not relay —
-        // `cleanup()` runs from the retransmission loop, which only a
-        // transport-enabled node starts — so without this the file grows by
-        // every destination ever heard, forever.
+        // `cleanup()` only sees entries held in memory, and these never were,
+        // so without this their rows would stay in the file for good.
         for key in expired {
-            removeFromDatabase(key)
+            needsSaving(key)
         }
 
         return adopted
     }
 
-    /// Save a path entry to the database.
-    private func saveToDatabase(_ entry: PathEntry) {
-        guard let db = db else { return }
+    /// Note that a destination's row is out of date, to be written with others.
+    ///
+    /// Every accepted announce, forwarded packet and failed link used to be a
+    /// write of its own, so a busy hub meant several a second.
+    private func needsSaving(_ destinationHash: Data) {
+        guard db != nil else { return }
+        unsaved.insert(destinationHash)
+        if unsaved.count >= Self.maxUnsaved {
+            flush()
+        } else if saveTask == nil {
+            saveTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(Self.saveDelay))
+                guard !Task.isCancelled else { return }
+                await self?.flush()
+            }
+        }
+    }
+
+    /// Write every change not yet saved, as one transaction.
+    ///
+    /// It happens by itself about two seconds after a change, and when the table
+    /// is released. If the database is busy the changes wait for the next one.
+    public func flush() {
+        saveTask?.cancel()
+        saveTask = nil
+        guard let db, !unsaved.isEmpty else { return }
+        migrate()
+        if Self.write(unsaved, from: paths, to: db) { unsaved.removeAll() }
+    }
+
+    /// Make the rows of `keys` match `paths`: written if there is an entry,
+    /// deleted if there isn't. Static, for `deinit`.
+    private static func write(_ keys: some Sequence<Data>, from paths: [Data: PathEntry], to db: OpaquePointer) -> Bool {
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+            logger.error("Failed to begin saving paths: \(String(cString: sqlite3_errmsg(db)))")
+            return false
+        }
 
         let upsertSQL = """
             INSERT OR REPLACE INTO paths (destination_hash, public_keys, interface_id, hop_count, timestamp, expires, random_blobs, ratchet, app_data, next_hop, announce_data)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
-        var stmt: OpaquePointer?
-
-        guard sqlite3_prepare_v2(db, upsertSQL, -1, &stmt, nil) == SQLITE_OK else {
-            logger.error("Failed to prepare insert statement")
-            return
+        var upsert: OpaquePointer?
+        var delete: OpaquePointer?
+        defer {
+            sqlite3_finalize(upsert)
+            sqlite3_finalize(delete)
         }
-        defer { sqlite3_finalize(stmt) }
-
-        _ = entry.destinationHash.withUnsafeBytes { ptr in
-            sqlite3_bind_blob(stmt, 1, ptr.baseAddress, Int32(entry.destinationHash.count), SQLITE_TRANSIENT)
+        guard sqlite3_prepare_v2(db, upsertSQL, -1, &upsert, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(db, "DELETE FROM paths WHERE destination_hash = ?", -1, &delete, nil) == SQLITE_OK else {
+            logger.error("Failed to prepare to save paths: \(String(cString: sqlite3_errmsg(db)))")
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            return false
         }
-        _ = entry.publicKeys.withUnsafeBytes { ptr in
-            sqlite3_bind_blob(stmt, 2, ptr.baseAddress, Int32(entry.publicKeys.count), SQLITE_TRANSIENT)
-        }
-        sqlite3_bind_text(stmt, 3, entry.interfaceId, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int(stmt, 4, Int32(entry.hopCount))
-        sqlite3_bind_double(stmt, 5, entry.timestamp.timeIntervalSince1970)
-        sqlite3_bind_double(stmt, 6, entry.expires.timeIntervalSince1970)
 
-        // random_blobs as JSON text
-        let blobsJson = Self.encodeRandomBlobs(entry.randomBlobs)
-        sqlite3_bind_text(stmt, 7, blobsJson, -1, SQLITE_TRANSIENT)
+        for key in keys {
+            let stmt: OpaquePointer?
+            if let entry = paths[key] {
+                stmt = upsert
+                _ = entry.destinationHash.withUnsafeBytes { ptr in
+                    sqlite3_bind_blob(stmt, 1, ptr.baseAddress, Int32(entry.destinationHash.count), SQLITE_TRANSIENT)
+                }
+                _ = entry.publicKeys.withUnsafeBytes { ptr in
+                    sqlite3_bind_blob(stmt, 2, ptr.baseAddress, Int32(entry.publicKeys.count), SQLITE_TRANSIENT)
+                }
+                sqlite3_bind_text(stmt, 3, entry.interfaceId, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(stmt, 4, Int32(entry.hopCount))
+                sqlite3_bind_double(stmt, 5, entry.timestamp.timeIntervalSince1970)
+                sqlite3_bind_double(stmt, 6, entry.expires.timeIntervalSince1970)
 
-        if let ratchet = entry.ratchet {
-            _ = ratchet.withUnsafeBytes { ptr in
-                sqlite3_bind_blob(stmt, 8, ptr.baseAddress, Int32(ratchet.count), SQLITE_TRANSIENT)
+                // random_blobs as JSON text
+                let blobsJson = Self.encodeRandomBlobs(entry.randomBlobs)
+                sqlite3_bind_text(stmt, 7, blobsJson, -1, SQLITE_TRANSIENT)
+
+                if let ratchet = entry.ratchet {
+                    _ = ratchet.withUnsafeBytes { ptr in
+                        sqlite3_bind_blob(stmt, 8, ptr.baseAddress, Int32(ratchet.count), SQLITE_TRANSIENT)
+                    }
+                } else {
+                    sqlite3_bind_null(stmt, 8)
+                }
+
+                if let appData = entry.appData {
+                    _ = appData.withUnsafeBytes { ptr in
+                        sqlite3_bind_blob(stmt, 9, ptr.baseAddress, Int32(appData.count), SQLITE_TRANSIENT)
+                    }
+                } else {
+                    sqlite3_bind_null(stmt, 9)
+                }
+
+                if let nextHop = entry.nextHop {
+                    _ = nextHop.withUnsafeBytes { ptr in
+                        sqlite3_bind_blob(stmt, 10, ptr.baseAddress, Int32(nextHop.count), SQLITE_TRANSIENT)
+                    }
+                } else {
+                    sqlite3_bind_null(stmt, 10)
+                }
+
+                if let announceData = entry.announceData {
+                    _ = announceData.withUnsafeBytes { ptr in
+                        sqlite3_bind_blob(stmt, 11, ptr.baseAddress, Int32(announceData.count), SQLITE_TRANSIENT)
+                    }
+                } else {
+                    sqlite3_bind_null(stmt, 11)
+                }
+            } else {
+                stmt = delete
+                _ = key.withUnsafeBytes { ptr in
+                    sqlite3_bind_blob(stmt, 1, ptr.baseAddress, Int32(key.count), SQLITE_TRANSIENT)
+                }
             }
-        } else {
-            sqlite3_bind_null(stmt, 8)
-        }
-
-        if let appData = entry.appData {
-            _ = appData.withUnsafeBytes { ptr in
-                sqlite3_bind_blob(stmt, 9, ptr.baseAddress, Int32(appData.count), SQLITE_TRANSIENT)
+            if sqlite3_step(stmt) != SQLITE_DONE {
+                logger.error("Failed to save path: \(String(cString: sqlite3_errmsg(db)))")
             }
-        } else {
-            sqlite3_bind_null(stmt, 9)
+            sqlite3_reset(stmt)
         }
 
-        if let nextHop = entry.nextHop {
-            _ = nextHop.withUnsafeBytes { ptr in
-                sqlite3_bind_blob(stmt, 10, ptr.baseAddress, Int32(nextHop.count), SQLITE_TRANSIENT)
-            }
-        } else {
-            sqlite3_bind_null(stmt, 10)
+        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            logger.error("Failed to finish saving paths: \(String(cString: sqlite3_errmsg(db)))")
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            return false
         }
-
-        if let announceData = entry.announceData {
-            _ = announceData.withUnsafeBytes { ptr in
-                sqlite3_bind_blob(stmt, 11, ptr.baseAddress, Int32(announceData.count), SQLITE_TRANSIENT)
-            }
-        } else {
-            sqlite3_bind_null(stmt, 11)
-        }
-
-        if sqlite3_step(stmt) != SQLITE_DONE {
-            logger.error("Failed to save path: \(String(cString: sqlite3_errmsg(db)))")
-        }
-    }
-
-    /// Remove a path from the database.
-    private func removeFromDatabase(_ destinationHash: Data) {
-        guard let db = db else { return }
-
-        let deleteSQL = "DELETE FROM paths WHERE destination_hash = ?"
-        var stmt: OpaquePointer?
-
-        guard sqlite3_prepare_v2(db, deleteSQL, -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
-
-        _ = destinationHash.withUnsafeBytes { ptr in
-            sqlite3_bind_blob(stmt, 1, ptr.baseAddress, Int32(destinationHash.count), SQLITE_TRANSIENT)
-        }
-
-        _ = sqlite3_step(stmt)
+        return true
     }
 
     /// Record a path from announce parameters.
@@ -884,7 +1014,15 @@ public actor PathTable {
             announceData: entry.announceData
         )
         paths[destinationHash] = touched
-        saveToDatabase(touched)
+        needsSaving(destinationHash)
+    }
+
+    /// Expire a path only if it still runs over `interfaceId` and comes from no
+    /// later announce than `emitted`. A newer one, learned while the old one was
+    /// being dialled, was never tried.
+    func expirePath(destinationHash: Data, ifInterface interfaceId: String, emitted: UInt64) {
+        guard let entry = paths[destinationHash], entry.latestEmissionTimestamp <= emitted else { return }
+        _ = expirePath(destinationHash: destinationHash, ifInterface: interfaceId)
     }
 
     /// M6: Force-expire a path to trigger rediscovery.
@@ -910,7 +1048,15 @@ public actor PathTable {
             announceData: entry.announceData
         )
         paths[destinationHash] = expired
-        saveToDatabase(expired)
+        needsSaving(destinationHash)
+    }
+
+    /// Expire a path only if it still runs over `interfaceId`, so a better one
+    /// learned meanwhile is left alone. Returns whether it was expired.
+    func expirePath(destinationHash: Data, ifInterface interfaceId: String) -> Bool {
+        guard let entry = paths[destinationHash], entry.interfaceId == interfaceId, !entry.isExpired else { return false }
+        expirePath(destinationHash: destinationHash)
+        return true
     }
 
     // MARK: - Removal
@@ -921,7 +1067,7 @@ public actor PathTable {
     public func remove(destinationHash: Data) {
         paths.removeValue(forKey: destinationHash)
         restoredKeys.remove(destinationHash)
-        removeFromDatabase(destinationHash)
+        needsSaving(destinationHash)
     }
 
     /// Atomically remove a path only if it currently references the given
@@ -941,7 +1087,7 @@ public actor PathTable {
         }
         paths.removeValue(forKey: destinationHash)
         restoredKeys.remove(destinationHash)
-        removeFromDatabase(destinationHash)
+        needsSaving(destinationHash)
         return true
     }
 
@@ -955,6 +1101,7 @@ public actor PathTable {
     /// Clear all paths from the database.
     private func clearDatabase() {
         guard let db = db else { return }
+        unsaved.removeAll()
         sqlite3_exec(db, "DELETE FROM paths", nil, nil, nil)
     }
 
@@ -964,18 +1111,23 @@ public actor PathTable {
     ///
     /// - Parameter activeInterfaceIds: Optional set of currently-active interface IDs.
     ///   If provided, paths referencing interfaces not in this set are also removed (H4).
+    /// - Parameter keysLifetime: How long after it was heard an expired entry is
+    ///   kept for the public keys `recall` reads. Python keeps those in a table
+    ///   of their own, so its paths can go at once. An expired entry is not a
+    ///   route: `lookup` skips it and `record` treats it as unknown.
     /// - Returns: Number of entries removed
     @discardableResult
-    public func cleanup(activeInterfaceIds: Set<String>? = nil) -> Int {
+    public func cleanup(activeInterfaceIds: Set<String>? = nil, keepingKeysFor keysLifetime: TimeInterval = 0) -> Int {
         let beforeCount = paths.count
 
         // Remove expired entries
-        let expiredKeys = paths.filter { $0.value.isExpired }.map { $0.key }
+        let keysSince = Date().addingTimeInterval(-keysLifetime)
+        let expiredKeys = paths.filter { $0.value.isExpired && $0.value.timestamp <= keysSince }.map { $0.key }
         for key in expiredKeys {
             paths.removeValue(forKey: key)
             pathStates.removeValue(forKey: key)
             restoredKeys.remove(key)
-            removeFromDatabase(key)
+            needsSaving(key)
         }
 
         // H4: Remove paths for dead interfaces
@@ -987,7 +1139,7 @@ public actor PathTable {
                 paths.removeValue(forKey: key)
                 pathStates.removeValue(forKey: key)
                 restoredKeys.remove(key)
-                removeFromDatabase(key)
+                needsSaving(key)
             }
         }
 

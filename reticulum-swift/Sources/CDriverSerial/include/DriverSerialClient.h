@@ -19,7 +19,19 @@
 
 #include "DriverSerialProtocol.h"
 
-#if __has_include(<IOKit/IOKitLib.h>)
+// The driver runs on iPadOS and macOS only. Some tvOS and visionOS SDKs carry
+// IOKit's headers too, so finding the header is not enough: this package links
+// IOKit on neither, and the calls would be left undefined.
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if __has_include(<IOKit/IOKitLib.h>) && !TARGET_OS_TV && !TARGET_OS_VISION && !TARGET_OS_WATCH
+#define DRIVER_SERIAL_AVAILABLE 1
+#else
+#define DRIVER_SERIAL_AVAILABLE 0
+#endif
+
+#if DRIVER_SERIAL_AVAILABLE
 
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
@@ -63,5 +75,5 @@ kern_return_t DriverSerialRead(DriverSerialPort *port, void *bytes, size_t *leng
 // certain the handler is not running and will not run again.
 void DriverSerialClose(DriverSerialPort *port);
 
-#endif /* __has_include(<IOKit/IOKitLib.h>) */
+#endif /* DRIVER_SERIAL_AVAILABLE */
 #endif /* DriverSerialClient_h */

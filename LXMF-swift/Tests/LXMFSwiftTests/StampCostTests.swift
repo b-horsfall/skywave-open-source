@@ -227,7 +227,7 @@ extension StampCostTests {
         for cost in [1, 8, 16, 26, 254] {
             let appData = packLXMF(.array([.null, .uint(UInt64(cost)), .array([])]))
             let parsed = await router.parseStampCostFromAppData(appData)
-            XCTAssertEqual(parsed, cost, "a legitimate cost must survive the new bound")
+            XCTAssertEqual(parsed, Double(cost), "a legitimate cost must survive the new bound")
         }
     }
 

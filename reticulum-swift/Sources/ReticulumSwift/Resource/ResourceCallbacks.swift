@@ -23,6 +23,8 @@ import Foundation
 /// ResourceCallbacks provides hooks into the resource transfer lifecycle:
 /// - resourceAdvertised: Called when a resource is advertised, return true to accept
 /// - resourceStarted: Called when resource transfer begins
+/// - resourceAssembled: Called with the whole transfer before it is proven to
+///   the sender, return false to leave it unproven
 /// - resourceConcluded: Called when resource transfer completes
 ///
 /// All methods have default implementations so only override what you need.
@@ -64,6 +66,17 @@ public protocol ResourceCallbacks: AnyObject, Sendable {
     /// - Parameter resource: The resource that started transferring
     func resourceStarted(_ resource: Resource) async
 
+    /// Called when an inbound transfer is whole, before its proof is sent.
+    ///
+    /// The proof is what tells the sender it arrived, so this is the place to
+    /// put the data somewhere it will last. Return false if that failed: no
+    /// proof is sent, and the sender finds out and may try again.
+    /// `resourceConcluded` follows either way.
+    ///
+    /// - Parameter resource: The resource, with its whole `assembledData`
+    /// - Returns: true to prove the transfer to the sender
+    func resourceAssembled(_ resource: Resource) async -> Bool
+
     /// Called when a resource transfer concludes.
     ///
     /// Called when the transfer completes successfully or fails.
@@ -83,6 +96,11 @@ extension ResourceCallbacks {
     /// Default implementation does nothing on resource start.
     public func resourceStarted(_ resource: Resource) async {
         // No-op
+    }
+
+    /// Default implementation proves every transfer that arrives whole.
+    public func resourceAssembled(_ resource: Resource) async -> Bool {
+        return true
     }
 
     /// Default implementation does nothing on resource conclusion.

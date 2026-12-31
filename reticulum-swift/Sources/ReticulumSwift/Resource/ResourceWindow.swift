@@ -44,6 +44,16 @@ public class ResourceWindow {
     /// Maximum window size (current ceiling based on performance).
     private(set) var windowMax: Int
 
+    /// Whether the link has shown it is fast. Until it has, requests go out one
+    /// round at a time as Python sends them, which is what a radio needs.
+    private(set) var isFast = false
+
+    /// Bytes per second over the last round that could be measured.
+    private(set) var lastRoundRate: Double = 0
+
+    /// The round rate at which the window last doubled.
+    private var rateAtLastDoubling: Double = 0
+
     /// Number of consecutive fast rate rounds.
     private var fastRateRounds: Int = 0
 
@@ -69,6 +79,35 @@ public class ResourceWindow {
         self.windowMax = ResourceConstants.WINDOW_MAX_SLOW
     }
 
+    /// What one transfer learned about a link, for the next one on it.
+    public struct Learned: Sendable, Equatable {
+        let window: Int
+        let windowMin: Int
+        let windowMax: Int
+        let isFast: Bool
+        let rateAtLastDoubling: Double
+    }
+
+    public var learned: Learned {
+        Learned(window: window, windowMin: windowMin, windowMax: windowMax,
+                isFast: isFast, rateAtLastDoubling: rateAtLastDoubling)
+    }
+
+    /// Start where the last transfer on this link left off.
+    ///
+    /// A file over 1 MB is one resource per megabyte, so without this every
+    /// megabyte starts again at four parts. Python carries the window
+    /// (`Link.last_resource_window`, Resource.py:219-224); the ceiling comes
+    /// along here because it was earned the same way.
+    public func adopt(_ learned: Learned) {
+        window = learned.window
+        windowMin = learned.windowMin
+        windowMax = learned.windowMax
+        isFast = learned.isFast
+        rateAtLastDoubling = learned.rateAtLastDoubling
+        if isFast { fastRateRounds = ResourceConstants.FAST_RATE_THRESHOLD }
+    }
+
     // MARK: - Window Adjustment
 
     /// Adjusts window size after all requested parts are received.
@@ -90,8 +129,17 @@ public class ResourceWindow {
     /// at `WINDOW_INITIAL` for the entire transfer: 4 parts in flight across all
     /// 277 of a medium photo, where the reference would have reached 10. It also
     /// meant `onTimeout` could only ever shrink, since nothing grew it back.
+    ///
+    /// On a fast round the window doubles instead, for as long as doubling
+    /// keeps making the transfer faster. One part a round takes 70 round trips
+    /// to reach the ceiling, and most files are finished by then.
     public func onRoundCompleted(transferRate: Double? = nil) {
-        if window < windowMax {
+        if let transferRate, transferRate > ResourceConstants.RATE_FAST,
+           transferRate > rateAtLastDoubling * 1.25 {
+            rateAtLastDoubling = transferRate
+            window = min(window * 2, windowMax)
+            updateWindowMin()
+        } else if window < windowMax {
             window += 1
             if (window - windowMin) > (ResourceConstants.WINDOW_FLEXIBILITY - 1) {
                 windowMin += 1
@@ -111,6 +159,7 @@ public class ResourceWindow {
         // growth above, once per round (Resource.py:925-935), which is what
         // makes the ceiling reachable while the transfer is still running.
         guard let transferRate else { return }
+        lastRoundRate = transferRate
 
         // The guards below are Python's, structurally, and the differences from
         // what was here matter:
@@ -130,6 +179,7 @@ public class ResourceWindow {
             fastRateRounds += 1
             if fastRateRounds == ResourceConstants.FAST_RATE_THRESHOLD {
                 windowMax = ResourceConstants.WINDOW_MAX_FAST
+                isFast = true
             }
         }
 
@@ -187,6 +237,18 @@ public class ResourceWindow {
         // it re-earn one is the conservative direction on a radio.
         fastRateRounds = 0
         verySlowRateRounds = 0
+    }
+
+    /// Stop treating the link as fast: several requests in a row went
+    /// unanswered, so whatever it was, it is not that now.
+    public func onLinkStalled() {
+        guard isFast else { return }
+        isFast = false
+        rateAtLastDoubling = 0
+        fastRateRounds = 0
+        windowMax = ResourceConstants.WINDOW_MAX_SLOW
+        window = min(window, windowMax)
+        updateWindowMin()
     }
 
     /// Updates window minimum based on current window size.

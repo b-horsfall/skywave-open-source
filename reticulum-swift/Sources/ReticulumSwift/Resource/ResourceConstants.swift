@@ -79,7 +79,26 @@ public enum ResourceConstants {
     /// The connection must sustain fast rates for this many measurement
     /// rounds before the window is expanded to WINDOW_MAX_FAST.
     /// Calculated as: WINDOW_MAX_SLOW - WINDOW_INITIAL - 2 = 10 - 4 - 2 = 4
-    public static let FAST_RATE_THRESHOLD: Int = 4
+    ///
+    /// Python's figure is 4, but it counts each round twice, once by how soon
+    /// the first part answers and once by the whole round (Resource.py:855 and
+    /// 925), so it gets there in two.
+    public static let FAST_RATE_THRESHOLD: Int = 2
+
+    /// How many later parts may arrive before an earlier one counts as lost.
+    /// Parts are sent in the order they are asked for, so on a fast link a
+    /// part overtaken by this many is not coming.
+    public static let OVERTAKEN_PARTS: Int = 8
+
+    /// Segments of one large file that may be unproven at a time on a fast link.
+    /// Each is up to 1 MB, so this is what a distant connection can hold.
+    public static let SEGMENTS_ON_WIRE: Int = 3
+
+    /// Unanswered requests in a row before a fast link is treated as slow.
+    public static let STALLED_REQUESTS: Int = 3
+
+    /// First wait for a proof on a link that has shown it is fast.
+    public static let FAST_PROOF_GRACE: TimeInterval = 0.5
 
     /// Number of consecutive very slow rounds to downgrade window.
     ///

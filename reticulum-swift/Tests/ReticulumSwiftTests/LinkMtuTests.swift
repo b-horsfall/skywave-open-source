@@ -161,7 +161,7 @@ final class LinkMtuTests: XCTestCase {
         // Verify the lookup
         let hwMtu = await transport.nextHopInterfaceHwMtu(for: destHash)
         XCTAssertNotNil(hwMtu, "nextHopInterfaceHwMtu should find the AutoInterfacePeer")
-        XCTAssertEqual(hwMtu, 1196, "AutoInterfacePeer.hwMtu should be 1196")
+        XCTAssertEqual(hwMtu, AutoInterfaceConstants.hwMTU)
     }
 
     func testNextHopInterfaceHwMtu_tcpInterface() async throws {

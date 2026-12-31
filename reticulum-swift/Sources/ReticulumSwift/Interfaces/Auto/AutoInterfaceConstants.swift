@@ -30,8 +30,23 @@ public enum AutoInterfaceConstants {
     /// Default data transfer port
     public static let defaultDataPort: UInt16 = 42671
 
-    /// Hardware MTU for AutoInterface
-    public static let hwMTU: Int = 1196
+    /// Largest packet for one datagram.
+    ///
+    /// Python's is 1196, one Ethernet frame. Links agree on the smaller of the
+    /// two ends, so a link to Python or an older Hail still uses 1196. Between
+    /// two that allow more, the system splits a datagram over several frames,
+    /// and a large file goes in a seventh of the parts: how fast it goes is
+    /// set by parts per round trip, not by the Wi-Fi. Darwin refuses to send a
+    /// datagram above 9216 bytes (`net.inet.udp.maxdgram`).
+    public static let hwMTU: Int = 8192
+
+    /// Receive buffer asked for on the data socket: a full window of the
+    /// largest parts, twice over.
+    static let dataReceiveBuffer: Int32 = 2 * 75 * 8192
+
+    /// How long a send waits for room when the system's queue is full.
+    static let sendRetryInterval: Duration = .milliseconds(2)
+    static let sendRetries = 100
 
     /// Peering timeout — remove peer after this long without hearing from them
     public static let peeringTimeout: TimeInterval = 22.0

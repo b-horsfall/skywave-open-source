@@ -153,6 +153,10 @@ final class WaitingWithoutAttemptsTests: XCTestCase {
         let before = await wire.sent.count
         await pathAppears(on: transport)
         await router.processOutbound()
+        // The pump's own pass may have had them in hand already.
+        for _ in 0..<100 where await wire.sent.count - before < 3 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
 
         let sizes = await wire.sent.dropFirst(before).map(\.count)
         XCTAssertEqual(sizes.count, 3)
@@ -231,8 +235,37 @@ final class WaitingWithoutAttemptsTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTAssertEqual(sent, 1, "The carrier coming up starts the attempt without anything else asking")
+        await settle()   // it leaves the queue once its row says it was sent
         pending = await router.pendingOutbound
         XCTAssertTrue(pending.isEmpty)
+    }
+
+    // MARK: Sent again as itself (Try Again, Leave in Mailbox)
+
+    func testResendQueuesTheSameMessageOnceAndKeepsItsHash() async throws {
+        let (router, transport, _, _) = try await makeRouter(carrier: false)
+        await pathAppears(on: transport)
+        var original = message("trailhead at 9")
+        try await router.handleOutbound(&original)
+
+        let whileQueued = await router.resend(original.hash, method: .direct)
+        XCTAssertFalse(whileQueued, "Still queued, so it is not queued twice")
+
+        await router.cancelPending(original.hash)
+        await passes(2, on: router)
+        var pending = await router.pendingOutbound
+        XCTAssertTrue(pending.isEmpty)
+
+        let again = await router.resend(original.hash, method: .propagated)
+        XCTAssertTrue(again)
+        pending = await router.pendingOutbound
+        XCTAssertEqual(pending.map(\.hash), [original.hash], "Same hash, so the recipient drops a copy it already has")
+        XCTAssertEqual(pending.first?.method, .propagated)
+        XCTAssertEqual(pending.first?.deliveryAttempts, 0)
+        XCTAssertEqual(pending.first?.timestamp, original.timestamp, "Keeps its place in the thread")
+
+        let unknown = await router.resend(Data(repeating: 0x42, count: 32), method: .direct)
+        XCTAssertFalse(unknown)
     }
 
     // MARK: Review fixes
@@ -460,6 +493,35 @@ final class WaitingWithoutAttemptsTests: XCTestCase {
         XCTAssertEqual(failed, [])
     }
 
+    /// #133: a direct message queued before a relaunch still falls back to the
+    /// mailbox. `tryPropagationOnFail` is not stored with the message, so the
+    /// restored copy comes back without it; the router's own setting covers it.
+    func testADirectMessageRestoredAfterARelaunchStillFallsBackToTheMailbox() async throws {
+        let (before, _, _, _) = try await makeRouter(carrier: false)
+        var queued = message("queued before the relaunch", method: .direct)
+        queued.tryPropagationOnFail = true
+        try await before.handleOutbound(&queued)
+
+        // The relaunch: a new router reads the same database.
+        let (router, transport, _, _) = try await makeRouter()
+        var restored = await router.pendingOutbound.first
+        XCTAssertEqual(restored?.hash, queued.hash, "Restored from disk")
+        XCTAssertEqual(restored?.tryPropagationOnFail, false, "The flag is not stored with the message")
+
+        let mailbox = Identity()
+        let node = Destination.hash(identity: mailbox, appName: "lxmf", aspects: ["propagation"])
+        await transport.getPathTable().record(entry: PathEntry(
+            destinationHash: node, publicKeys: mailbox.publicKeys, interfaceId: "wire", hopCount: 1,
+            randomBlob: Data((0..<10).map { _ in UInt8.random(in: 0...255) })))
+        await router.setOutboundPropagationNode(node)
+        await router.registerIdentity(peer)          // keys known, no path to them
+        await router.setPropagationFallback(true)
+
+        await passes(2, on: router)                  // a path wait, then the hand-off
+        restored = await router.pendingOutbound.first { $0.hash == queued.hash }
+        XCTAssertEqual(restored?.method, .propagated, "Handed to the mailbox after the first path wait")
+    }
+
     /// A message for the mailbox goes when the mailbox can be reached, whether
     /// or not there is a path to its recipient. A regression guard: it passes
     /// on the code before the review too, and fails if the mailbox branch is
@@ -472,6 +534,10 @@ final class WaitingWithoutAttemptsTests: XCTestCase {
             destinationHash: node, publicKeys: mailbox.publicKeys, interfaceId: "wire", hopCount: 1,
             randomBlob: Data((0..<10).map { _ in UInt8.random(in: 0...255) })))
         await router.setOutboundPropagationNode(node)
+        // Their keys are known (remembered from an earlier announce); only the
+        // path to them is missing. With no keys the message cannot be sealed
+        // for them, and waiting for their path is right.
+        await router.registerIdentity(peer)
         var mail = message("via the mailbox", method: .propagated)
         try await router.handleOutbound(&mail)
         await router.makeEverythingDueForTesting()
@@ -487,6 +553,47 @@ final class WaitingWithoutAttemptsTests: XCTestCase {
         XCTAssertEqual(attempts, 1, "Tried towards the mailbox")
         let said = await reports.deferrals.map(\.reason)
         XCTAssertFalse(said.contains(LXMRouter.WAITING_FOR_ROUTE), "Not held for a path to the recipient")
+    }
+
+    /// #128 follow-up: two messages on the mini waited a day for a mailbox it
+    /// had no path to, while a live route to their recipient carried newer ones.
+    func testAMailboxMessageGoesDirectWhenOnlyTheRecipientIsReachable() async throws {
+        let (router, transport, _, _) = try await makeRouter()
+        let unreachable = Destination.hash(identity: Identity(), appName: "lxmf", aspects: ["propagation"])
+        await router.setOutboundPropagationNode(unreachable)
+        await pathAppears(on: transport)
+        var mail = message("via the mailbox", method: .propagated)
+        try await router.handleOutbound(&mail)
+        await router.makeEverythingDueForTesting()
+        let pass = Task { await router.processOutbound() }
+        defer { pass.cancel() }
+        var method: LXDeliveryMethod?
+        for _ in 0..<100 {
+            method = await router.pendingOutbound.first?.method
+            if method == .direct { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(method, .direct, "Sent to the recipient, not held for the mailbox")
+    }
+
+    /// And not when the mailbox is reachable: the person chose the mailbox.
+    func testAMailboxMessageStaysWithAReachableMailbox() async throws {
+        let (router, transport, _, _) = try await makeRouter()
+        let mailbox = Identity()
+        let node = Destination.hash(identity: mailbox, appName: "lxmf", aspects: ["propagation"])
+        await transport.getPathTable().record(entry: PathEntry(
+            destinationHash: node, publicKeys: mailbox.publicKeys, interfaceId: "wire", hopCount: 1,
+            randomBlob: Data((0..<10).map { _ in UInt8.random(in: 0...255) })))
+        await router.setOutboundPropagationNode(node)
+        await pathAppears(on: transport)
+        var mail = message("via the mailbox", method: .propagated)
+        try await router.handleOutbound(&mail)
+        await router.makeEverythingDueForTesting()
+        let pass = Task { await router.processOutbound() }
+        defer { pass.cancel() }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let method = await router.pendingOutbound.first?.method
+        XCTAssertEqual(method, .propagated)
     }
 
     func testASecondConnectionComingUpAsksForThePathAgainAtOnce() async throws {
@@ -565,6 +672,28 @@ final class WaitingWithoutAttemptsTests: XCTestCase {
         let failed = await reports.failed
         XCTAssertEqual(failed, [stale.hash], "The day-long backstop is unchanged")
     }
+
+    func testAShortenedAgeLimitFailsSooner() async throws {
+        let (router, _, _, reports) = try await makeRouter(carrier: false)
+        await router.setMaxOutboundAge(30)
+        var msg = message("hello", age: 60)
+        try await router.handleOutbound(&msg)
+        await passes(1, on: router)
+        await settle()
+        let failed = await reports.failed
+        XCTAssertEqual(failed, [msg.hash], "A debug-shortened limit reaches Not Delivered")
+    }
+
+    func testTheAgeLimitNeverGoesBelowThirtySeconds() async throws {
+        let (router, _, _, reports) = try await makeRouter(carrier: false)
+        await router.setMaxOutboundAge(1)
+        var msg = message("hello", age: 10)
+        try await router.handleOutbound(&msg)
+        await passes(1, on: router)
+        await settle()
+        let failed = await reports.failed
+        XCTAssertTrue(failed.isEmpty, "The limit floors at 30 s")
+    }
 }
 
 extension LXMRouter {
@@ -573,6 +702,11 @@ extension LXMRouter {
     }
 
     /// End every pending message's wait, as time passing would.
+    /// A pass of our own, not one that finds the pump already at it.
+    func processOutboundWhenIdle() async {
+        while processingOutbound { try? await Task.sleep(nanoseconds: 10_000_000) }
+        await processOutbound()
+    }
     func makeEverythingDueForTesting() {
         for index in pendingOutbound.indices { pendingOutbound[index].nextDeliveryAttempt = nil }
     }

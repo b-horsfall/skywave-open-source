@@ -28,6 +28,8 @@ public enum PaperIngestResult: Sendable, Equatable {
     case notForThisDevice
     /// Addressed here and could not be decrypted, or failed verification.
     case unreadable
+    /// Readable, and could not be saved. Reading it again may work.
+    case notSaved
     /// Not an `lxm://` link, or not one that decodes.
     case invalid
 }
@@ -118,7 +120,8 @@ extension LXMRouter {
         guard deliveryDestinations[destination] != nil else { return .notForThisDevice }
 
         guard let outcome = await ingestPropagatedMessage(lxmfData, method: .paper) else { return .unreadable }
-        // `lxmfDelivery` also refuses a message it already holds by hash.
+        guard outcome.saved else { return .notSaved }
+        // Delivery also refuses a message it already holds by hash.
         return outcome.accepted ? .delivered(from: outcome.source) : .duplicate
     }
 }

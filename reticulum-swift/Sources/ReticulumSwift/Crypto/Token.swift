@@ -17,7 +17,6 @@
 
 import Foundation
 import CryptoKit
-import CryptoSwift
 
 public enum TokenError: Error, Equatable {
     case invalidFormat
@@ -111,17 +110,12 @@ public struct Token {
         }
 
         // AES-256-CBC encryption with PKCS7 padding
-        let aes = try AES(
-            key: Array(encryptionKey),
-            blockMode: CBC(iv: Array(iv)),
-            padding: .pkcs7
-        )
-        let ciphertext = try aes.encrypt(Array(plaintext))
+        let ciphertext = try AESCBC.encrypt(plaintext, key: encryptionKey, iv: iv)
 
         // Build signed portion: IV + ciphertext
         var signedParts = Data()
         signedParts.append(iv)
-        signedParts.append(contentsOf: ciphertext)
+        signedParts.append(ciphertext)
 
         // HMAC-SHA256 over IV + ciphertext (encrypt-then-MAC)
         let hmac = HMAC<SHA256>.authenticationCode(
@@ -154,8 +148,8 @@ public struct Token {
         }
 
         // Extract components
-        let iv = Data(token.prefix(16))
-        let ciphertext = Data(token.dropFirst(16).dropLast(32))
+        let iv = token.prefix(16)
+        let ciphertext = token.dropFirst(16).dropLast(32)
         let receivedHMAC = Data(token.suffix(32))
 
         // Verify HMAC FIRST (encrypt-then-MAC pattern)
@@ -171,18 +165,7 @@ public struct Token {
         }
 
         // Decrypt only after HMAC verification passes
-        let aes = try AES(
-            key: Array(encryptionKey),
-            blockMode: CBC(iv: Array(iv)),
-            padding: .pkcs7
-        )
-
-        do {
-            let plaintext = try aes.decrypt(Array(ciphertext))
-            return Data(plaintext)
-        } catch {
-            throw TokenError.decryptionFailed
-        }
+        return try AESCBC.decrypt(ciphertext, key: encryptionKey, iv: iv)
     }
 
     // MARK: - Constant-Time Comparison

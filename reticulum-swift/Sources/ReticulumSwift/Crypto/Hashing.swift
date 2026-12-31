@@ -149,6 +149,26 @@ extension Data {
     ///
     /// - Returns: Hex string
     public var hexString: String {
-        map { String(format: "%02x", $0) }.joined()
+        let digits = Array("0123456789abcdef".utf8)
+        var text = [UInt8]()
+        text.reserveCapacity(count * 2)
+        for byte in self {
+            text.append(digits[Int(byte >> 4)])
+            text.append(digits[Int(byte & 0x0F)])
+        }
+        return String(decoding: text, as: UTF8.self)
     }
+
+    /// The same text, for a log line: not made until something reads it.
+    var logHex: LogHex { LogHex(data: self) }
+}
+
+/// Bytes that turn into hex only if the log line they are in is kept.
+///
+/// `Logger` doesn't evaluate what it interpolates unless the line is wanted, but
+/// a `let hex = …` above the call always runs. On the paths every packet takes,
+/// those added up to several strings per packet that nobody read.
+struct LogHex: CustomStringConvertible, Sendable {
+    let data: Data
+    var description: String { data.hexString }
 }

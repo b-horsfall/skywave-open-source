@@ -37,6 +37,10 @@ public enum LXMFConstants {
     /// Python: FIELD_TICKET = 0x0C (LXMF.py)
     public static let FIELD_TICKET: UInt8 = 0x0C
 
+    /// Names the custom data a message carries, for the apps that know it.
+    /// Python: FIELD_CUSTOM_TYPE = 0xFB (LXMF.py)
+    public static let FIELD_CUSTOM_TYPE: UInt8 = 0xFB
+
     /// Ticket hash length in bytes (for propagation nodes)
     /// Python: TICKET_LENGTH = RNS.Identity.TRUNCATED_HASHLENGTH//8 = 16
     public static let TICKET_LENGTH = 16

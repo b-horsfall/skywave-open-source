@@ -241,25 +241,27 @@ extension BLEError: LocalizedError {
             return "The radio has forgotten this phone, but iOS still thinks they're paired. "
                 + "Open Settings › Bluetooth, tap the ⓘ next to the radio and choose Forget This Device. "
                 + "Then hold the button on the radio for about 5 seconds to let it accept a new pairing, "
-                + "and connect again from Skywave within 30 seconds."
+                + "and connect again from Hail within 30 seconds."
         case .encryptionTimedOut:
-            return "The radio didn't finish securing the connection. Skywave will try again."
+            return "The radio didn't finish securing the connection. Hail will try again."
         case .bluetoothNotReady:
-            return "Bluetooth is not ready (check if Bluetooth is enabled)"
+            return "Bluetooth is off. Turn it on in Control Center."
         case .bluetoothUnauthorized:
-            return "Bluetooth permission denied (check Settings > Privacy > Bluetooth)"
+            return "Hail isn't allowed to use Bluetooth. You can allow it in iOS Settings › Hail."
         case .bluetoothUnsupported:
             return "Bluetooth Low Energy is not supported on this device"
         case .connectionTimedOut:
-            return "Connection timed out (no RNode found within \(BLEConstants.CONNECTION_TIMEOUT)s)"
+            // Plain words with a next step, because this is shown as is on
+            // Connections and in Traffic (Hail #141). The timeout is in the log.
+            return "Radio not found. Turn it on, or bring it closer."
         case .peripheralConnectTimedOut:
-            return "Found the RNode, but connecting to it timed out after \(BLEConstants.CONNECTION_TIMEOUT)s"
+            return "Found the radio, but it didn't finish connecting. Hail will try again."
         case .rememberedPeripheralUnreachable:
-            return "The remembered RNode didn't answer within \(BLEConstants.CONNECTION_TIMEOUT)s — it may be off or out of range"
+            return "Radio didn't answer. Turn it on, or bring it closer."
         case .bluetoothReadyTimedOut:
-            return "Bluetooth never became ready (waited \(BLEConstants.BLUETOOTH_READY_TIMEOUT)s)"
+            return "Bluetooth didn't start. Check that Bluetooth is on in Control Center."
         case .peripheralNotFound:
-            return "No RNode peripheral discovered during scan"
+            return "Radio not found. Turn it on, or bring it closer."
         case .serviceDiscoveryFailed:
             return "Nordic UART Service not found on peripheral"
         case .characteristicDiscoveryFailed:

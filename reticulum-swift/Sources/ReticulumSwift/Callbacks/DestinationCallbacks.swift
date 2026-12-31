@@ -145,10 +145,8 @@ public actor DefaultCallbackManager: DestinationCallbackManager {
     ///   - packet: Original packet
     ///   - destinationHash: 16-byte destination hash
     public func deliver(data: Data, packet: Packet, to destinationHash: Data) {
-        let destHex = destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-        let registeredKeys = closureCallbacks.keys.map { $0.prefix(8).map { String(format: "%02x", $0) }.joined() }
+        let destHex = destinationHash.prefix(8).logHex
         logger.debug("deliver(): destHash=\(destHex), dataLen=\(data.count)")
-        logger.debug("Registered callback keys: \(registeredKeys)")
 
         // Invoke all closure callbacks
         if let callbacks = closureCallbacks[destinationHash] {

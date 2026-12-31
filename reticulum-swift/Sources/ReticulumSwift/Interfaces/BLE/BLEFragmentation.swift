@@ -38,6 +38,18 @@ public struct BLEFragmenter: Sendable {
     /// Maximum payload bytes per fragment (MTU - header size).
     public let maxPayload: Int
 
+    /// Payload of a fragment that is 16 bytes with its header.
+    static let identityLookalike = 16 - BLEMeshConstants.headerSize
+
+    /// Whether 16 bytes from a peer are the end of a packet, not its identity.
+    /// Only a last piece can be that short: `minMTU` is 20.
+    static func isLastPiece(_ data: Data) -> Bool {
+        guard data.count >= BLEMeshConstants.headerSize else { return false }
+        let head = [UInt8](data.prefix(BLEMeshConstants.headerSize))
+        let seq = Int(head[1]) << 8 | Int(head[2]), total = Int(head[3]) << 8 | Int(head[4])
+        return head[0] == BLEMeshConstants.fragmentEnd && total > 1 && seq == total - 1
+    }
+
     /// MTU this fragmenter was configured with.
     public let mtu: Int
 
@@ -60,7 +72,10 @@ public struct BLEFragmenter: Sendable {
         var chunks: [Data] = []
         var offset = 0
         while offset < packet.count {
-            let end = min(offset + maxPayload, packet.count)
+            var end = min(offset + maxPayload, packet.count)
+            // A 16-byte write is taken for an identity and ignored, so never
+            // end on one: this piece gives a byte to the last.
+            if maxPayload > 1, packet.count - end == Self.identityLookalike { end -= 1 }
             chunks.append(packet[offset..<end])
             offset = end
         }
@@ -126,6 +141,18 @@ private struct ReassemblyBuffer {
 
     var isComplete: Bool {
         fragments.count == Int(totalFragments)
+    }
+
+    /// Whether a first piece that arrives now starts another packet.
+    /// Only a repeat of this packet's own first piece, or one that comes early
+    /// among pieces out of order, belongs here.
+    func isStale(before first: Data, of total: UInt16) -> Bool {
+        guard totalFragments == total else { return true }
+        // On a small MTU two packets to one address can open with the same piece,
+        // so one that comes after later pieces is new even when it matches.
+        if let own = fragments[0] { return fragments.count > 1 || own != first }
+        // Everything but the first piece: it was lost, and this is the next packet's.
+        return fragments.count == Int(total) - 1
     }
 
     func assemble() -> Data {
@@ -202,6 +229,14 @@ public final class BLEReassembler: @unchecked Sendable {
         defer { lock.unlock() }
 
         statistics.fragmentsReceived += 1
+
+        // Pieces arrive in order, so a new first piece means the packet before it
+        // lost one. Drop that packet, not this one, or one loss costs several.
+        if seq == 0, let held = buffers[senderId],
+           held.isStale(before: Data(payload), of: total) {
+            statistics.errorsEncountered += 1
+            buffers.removeValue(forKey: senderId)
+        }
 
         if var buffer = buffers[senderId] {
             // Check total consistency

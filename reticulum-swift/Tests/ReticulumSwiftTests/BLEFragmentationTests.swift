@@ -194,9 +194,9 @@ final class BLEFragmentationTests: XCTestCase {
     func testDuplicateMismatchThrows() {
         let reassembler = BLEReassembler()
 
-        // Create two fragments with same seq/total but different payload
-        let frag1 = Data([0x01, 0x00, 0x00, 0x00, 0x02, 0xAA]) // START, seq=0, total=2, payload=0xAA
-        let frag2 = Data([0x01, 0x00, 0x00, 0x00, 0x02, 0xBB]) // START, seq=0, total=2, payload=0xBB
+        // Two fragments with same seq/total but different payload
+        let frag1 = Data([0x02, 0x00, 0x01, 0x00, 0x03, 0xAA]) // CONTINUE, seq=1, total=3, payload=0xAA
+        let frag2 = Data([0x02, 0x00, 0x01, 0x00, 0x03, 0xBB]) // CONTINUE, seq=1, total=3, payload=0xBB
 
         _ = try! reassembler.receiveFragment(frag1, senderId: "peer1")
         XCTAssertThrowsError(try reassembler.receiveFragment(frag2, senderId: "peer1")) { error in
@@ -206,6 +206,71 @@ final class BLEFragmentationTests: XCTestCase {
                 XCTFail("Expected duplicateMismatch, got \(error)")
             }
         }
+    }
+
+    /// A packet that lost a piece must not take the next ones with it.
+    func testANewPacketReplacesOneThatLostAPiece() throws {
+        let reassembler = BLEReassembler()
+        let fragmenter = BLEFragmenter(mtu: 20)
+        let packets = [67, 86, 86, 67].enumerated().map { Data(repeating: UInt8($0.offset + 1), count: $0.element) }
+        var received: [Data] = []
+        for (index, packet) in packets.enumerated() {
+            var pieces = fragmenter.fragment(packet)
+            if index < 2 { pieces.removeLast() }
+            for piece in pieces {
+                if let whole = try reassembler.receiveFragment(piece, senderId: "peer1") { received.append(whole) }
+            }
+        }
+        XCTAssertEqual(received, Array(packets.suffix(2)))
+    }
+
+    /// Two packets to one address share their first bytes, which is all the first
+    /// piece holds on a small MTU.
+    func testANewPacketWithTheSameFirstPieceReplacesOneThatLostAPiece() throws {
+        let reassembler = BLEReassembler()
+        let fragmenter = BLEFragmenter(mtu: 20)
+        let lost = Data(repeating: 7, count: 15) + Data(repeating: 1, count: 40)
+        let next = Data(repeating: 7, count: 15) + Data(repeating: 2, count: 40)
+        for piece in fragmenter.fragment(lost).dropLast() {
+            XCTAssertNil(try reassembler.receiveFragment(piece, senderId: "peer1"))
+        }
+        XCTAssertEqual(try fragmenter.fragment(next).compactMap {
+            try reassembler.receiveFragment($0, senderId: "peer1")
+        }, [next])
+    }
+
+    /// The same when the piece it lost was its first, whatever the sizes.
+    func testANewPacketReplacesOneThatLostItsFirstPiece() throws {
+        let fragmenter = BLEFragmenter(mtu: 20)
+        for (lost, next) in [(67, 67), (67, 86), (86, 67), (20, 20)] {
+            let reassembler = BLEReassembler()
+            for piece in fragmenter.fragment(Data(repeating: 1, count: lost)).dropFirst() {
+                XCTAssertNil(try reassembler.receiveFragment(piece, senderId: "peer1"))
+            }
+            let packet = Data(repeating: 2, count: next)
+            XCTAssertEqual(try fragmenter.fragment(packet).compactMap {
+                try reassembler.receiveFragment($0, senderId: "peer1")
+            }, [packet], "\(lost) then \(next) bytes")
+        }
+    }
+
+    /// 16 bytes are taken for a peer's identity, so no piece may be that long.
+    func testNoPieceIsAsLongAsAnIdentity() throws {
+        for mtu in [20, 23, 41, 182, 512] {
+            for size in 19...600 {
+                let packet = Data((0..<size).map { UInt8($0 & 0xFF) })
+                let pieces = BLEFragmenter(mtu: mtu).fragment(packet)
+                XCTAssertFalse(pieces.contains { $0.count == 16 || $0.count > mtu }, "\(size) bytes at \(mtu)")
+                let reassembler = BLEReassembler()
+                XCTAssertEqual(try pieces.compactMap { try reassembler.receiveFragment($0, senderId: "peer1") }, [packet])
+            }
+        }
+    }
+
+    /// An older app still sends them, so the receiver tells the two apart.
+    func testLastPieceIsNotAnIdentity() {
+        XCTAssertTrue(BLEFragmenter.isLastPiece(Data([0x03, 0x00, 0x05, 0x00, 0x06]) + Data(count: 11)))
+        XCTAssertFalse(BLEFragmenter.isLastPiece(Data(repeating: 0x03, count: 16)))
     }
 
     func testTotalMismatchThrows() {

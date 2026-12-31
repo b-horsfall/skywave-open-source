@@ -91,6 +91,7 @@ final class PathTablePersistenceTests: XCTestCase {
             let first = try PathTable(databasePath: databasePath)
             await first.loadPersisted()
             await first.record(entry: written)
+            await first.flush()
         }
 
         let second = try await reopened()
@@ -109,6 +110,7 @@ final class PathTablePersistenceTests: XCTestCase {
             await first.loadPersisted()
             await first.record(entry: entry(via: "tcp-hub", emitted: 1_000,
                                             expires: Date().addingTimeInterval(-60)))
+            await first.flush()
         }
 
         let second = try PathTable(databasePath: databasePath)
@@ -129,6 +131,7 @@ final class PathTablePersistenceTests: XCTestCase {
             let first = try PathTable(databasePath: databasePath)
             await first.loadPersisted()
             await first.record(entry: entry(via: "tcp-old", emitted: 1_000))
+            await first.flush()
         }
 
         let second = try await reopened()
@@ -151,6 +154,7 @@ final class PathTablePersistenceTests: XCTestCase {
             let first = try PathTable(databasePath: databasePath)
             await first.loadPersisted()
             await first.record(entry: entry(via: "auto-auto-fe80::1", emitted: 1_000))
+            await first.flush()
         }
 
         let second = try await reopened()
@@ -171,6 +175,80 @@ final class PathTablePersistenceTests: XCTestCase {
 
         let accepted = await table.record(entry: entry(via: "tcp-hub", emitted: 2_000))
         XCTAssertFalse(accepted)
+    }
+
+    // MARK: - When rows are written
+
+    private func many(_ count: Int, emitted: UInt64) -> [PathEntry] {
+        (0..<count).map { index in
+            PathEntry(destinationHash: Data(repeating: UInt8(index), count: 16),
+                      publicKeys: Data(repeating: 1, count: 64), interfaceId: "tcp-hub", hopCount: 2,
+                      randomBlob: blob(emitted))
+        }
+    }
+
+    /// A busy hub announces many times a second. Those used to be a write each.
+    func testAnnouncesAreSavedTogether() async throws {
+        let table = try PathTable(databasePath: databasePath)
+        await table.loadPersisted()
+        for entry in many(50, emitted: 1_000) { await table.record(entry: entry) }
+        XCTAssertEqual(try rowCount(), 0)
+        await table.flush()
+        XCTAssertEqual(try rowCount(), 50)
+    }
+
+    func testTheyAreSavedWithoutBeingAsked() async throws {
+        let table = try PathTable(databasePath: databasePath)
+        await table.loadPersisted()
+        for entry in many(3, emitted: 1_000) { await table.record(entry: entry) }
+        try await Task.sleep(nanoseconds: 2_600_000_000)
+        XCTAssertEqual(try rowCount(), 3)
+    }
+
+    /// The table going away saves what was waiting.
+    func testReleasingTheTableSaves() async throws {
+        do {
+            let table = try PathTable(databasePath: databasePath)
+            await table.loadPersisted()
+            for entry in many(3, emitted: 1_000) { await table.record(entry: entry) }
+        }
+        for _ in 0..<50 where try rowCount() == 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(try rowCount(), 3)
+    }
+
+    func testOnlyTheLastStateOfARouteIsSaved() async throws {
+        let table = try PathTable(databasePath: databasePath)
+        await table.loadPersisted()
+        let entries = many(3, emitted: 1_000)
+        for entry in entries { await table.record(entry: entry) }
+        await table.remove(destinationHash: entries[0].destinationHash)
+        await table.flush()
+        XCTAssertEqual(try rowCount(), 2)
+
+        await table.removeAll()
+        await table.flush()
+        XCTAssertEqual(try rowCount(), 0)
+    }
+
+    /// Rows written before a path kept more than one blob, or its announce.
+    func testRowsFromTheFirstSchemaAreCarriedOver() async throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(databasePath, &db), SQLITE_OK)
+        let expires = Date().addingTimeInterval(3600).timeIntervalSince1970
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TABLE paths (destination_hash BLOB PRIMARY KEY, public_keys BLOB NOT NULL,
+                interface_id TEXT NOT NULL, hop_count INTEGER NOT NULL, timestamp REAL NOT NULL,
+                expires REAL NOT NULL, random_blob BLOB NOT NULL, ratchet BLOB, app_data BLOB, next_hop BLOB);
+            INSERT INTO paths VALUES (x'\(destination.hexString)', x'0102', 'tcp-hub', 3, 1.0, \(expires),
+                x'00000000000000000009', NULL, NULL, NULL);
+            """, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        let table = try await reopened()
+        let carried = await table.lookup(destinationHash: destination)
+        XCTAssertEqual(carried?.hopCount, 3)
+        XCTAssertEqual(carried?.randomBlobs, [Data([0, 0, 0, 0, 0, 0, 0, 0, 0, 9])])
+        XCTAssertEqual(try rowCount(), 1)
     }
 
     private static let lanFirst: @Sendable (String) -> Int = { id in

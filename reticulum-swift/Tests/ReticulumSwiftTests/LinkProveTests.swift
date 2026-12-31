@@ -234,7 +234,8 @@ final class LinkProveTests: XCTestCase {
         let dest = Destination(identity: identity, appName: "test", aspects: ["prove2"])
 
         let encKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
-        let sigKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        let initiatorSigningKey = Curve25519.Signing.PrivateKey()
+        let sigKey = initiatorSigningKey.publicKey.rawRepresentation
         let signaling = IncomingLinkRequest.encodeSignaling(
             mtu: 500, mode: LinkConstants.MODE_DEFAULT
         )
@@ -286,26 +287,23 @@ final class LinkProveTests: XCTestCase {
             data: Data("payload-for-hash-derivation".utf8)
         )
         let originalHash = originalPacket.getFullHash()
-        let truncatedHash = originalPacket.getTruncatedHash()
 
         // ---- Register callback BEFORE injecting proof --------------
         let callbackFired = expectation(description: "delivery proof callback fires")
-        await transport.registerProofCallback(truncatedHash: truncatedHash) {
+        let peerKey = await link.peerSigningKey
+        let expected = ExpectedProof(packetHash: originalHash, signingKey: try XCTUnwrap(peerKey))
+        await transport.registerProofCallback(expected) {
             callbackFired.fulfill()
         }
 
         // ---- Build + inject a link PROOF packet ---------------------
-        // Real proofs sign the hash with the link's signing key, but
-        // `handleDataProof` only matches by hash — it doesn't validate
-        // the signature on the callback path. A 96-byte explicit-format
-        // proof with the right packet hash + a 64-byte filler is
-        // sufficient to exercise the callback dispatch. Real-link
-        // signature verification happens at the python sender end via
-        // `PacketReceipt.validate_link_proof` and is covered by the
-        // provePacket wire-format test above.
+        // The packet hash, then the link peer's signature over it. The
+        // peer here is the initiator, which signs with the key it sent in
+        // its link request. ProofSignatureTests covers proofs that don't
+        // verify.
         var proofData = Data()
         proofData.append(originalHash)
-        proofData.append(Data(repeating: 0, count: 64))
+        proofData.append(try initiatorSigningKey.signature(for: originalHash))
         let proofHeader = PacketHeader(
             headerType: .header1,
             hasContext: false,

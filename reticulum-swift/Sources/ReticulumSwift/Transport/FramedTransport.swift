@@ -138,8 +138,8 @@ public class FramedTransport: Transport {
     /// Accumulates data in buffer and extracts complete HDLC frames.
     /// Each complete frame is delivered via onDataReceived callback.
     private func handleReceivedData(_ data: Data) {
-        let hexDump = data.prefix(40).map { String(format: "%02x", $0) }.joined()
-        logger.debug("Raw TCP data: \(data.count, privacy: .public) bytes: \(hexDump, privacy: .public)")
+        // The hex is made inside the log call, which skips it when the line isn't kept.
+        logger.debug("Raw TCP data: \(data.count, privacy: .public) bytes: \(data.prefix(40).map { String(format: "%02x", $0) }.joined(), privacy: .public)")
 
         bufferLock.lock()
         var data = data
@@ -172,8 +172,7 @@ public class FramedTransport: Transport {
 
         // Deliver each frame to callback
         for frame in frames {
-            let frameHex = frame.prefix(20).map { String(format: "%02x", $0) }.joined()
-            logger.debug("Delivering frame: \(frame.count, privacy: .public) bytes: \(frameHex, privacy: .public)")
+            logger.debug("Delivering frame: \(frame.count, privacy: .public) bytes: \(frame.prefix(20).map { String(format: "%02x", $0) }.joined(), privacy: .public)")
             onDataReceived?(frame)
         }
     }

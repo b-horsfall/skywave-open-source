@@ -87,6 +87,40 @@ public struct ParsedAnnounce: Sendable, Equatable {
     }
 }
 
+// MARK: - RNS 1.6 announce extension payload
+
+extension ParsedAnnounce {
+    /// RNS 1.6 appends a fixed 18-byte block to `app_data` on stamped announces:
+    /// `0xC1 | flags | stamp(14) | lr_cost_fraction | lr_cost_integer` (Identity.py
+    /// `EXTPAYLOADMARKER`, `EXTPAYLOADLENGTH`; Destination.py `_announce`).
+    /// The signature covers it, so `appData` stays raw for validation.
+    static let extPayloadMarker: UInt8 = 0xC1
+    static let extPayloadLength = 2 + 14 + 2
+    static let stampCostCap = 100.0
+
+    /// The announced link-request stamp cost, when the extension block is present
+    /// and in a format 1.6 knows (MSB reserved flag clear, cost within the cap).
+    /// Same structural test as Python; the stamp itself is not verified — 1.6.0
+    /// does not enforce, and we do not either.
+    public var announcedLinkCost: Double? {
+        guard let d = appData, d.count >= Self.extPayloadLength else { return nil }
+        let block = Data(d.suffix(Self.extPayloadLength))
+        guard block[block.startIndex] == Self.extPayloadMarker else { return nil }
+        let anchor = block[block.endIndex - 1]
+        guard anchor & 0x80 == 0 else { return nil }
+        let cost = Double(anchor & 0x7F) + Double(block[block.endIndex - 2]) / 256.0
+        return cost <= Self.stampCostCap ? cost : nil
+    }
+
+    /// `appData` as the application should see it: extension block removed,
+    /// and `nil` when nothing else was announced (as Identity.validate_announce).
+    public var applicationData: Data? {
+        guard announcedLinkCost != nil, let d = appData else { return appData }
+        let rest = d.dropLast(Self.extPayloadLength)
+        return rest.isEmpty ? nil : Data(rest)
+    }
+}
+
 // MARK: - Announce Validator
 
 /// Validates received announce packets by parsing and verifying signatures.

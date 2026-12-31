@@ -94,6 +94,7 @@ public actor SerialInterface: @preconcurrency NetworkInterface {
     public private(set) var state: InterfaceState = .disconnected
     /// The base MTU: like UDP, the reference never raises a link's MTU here.
     public var hwMtu: Int { 500 }
+    public var isLowBandwidth: Bool { true }
     public private(set) var bytesSent: UInt64 = 0
     public private(set) var bytesReceived: UInt64 = 0
     public private(set) var lastErrorDescription: String?

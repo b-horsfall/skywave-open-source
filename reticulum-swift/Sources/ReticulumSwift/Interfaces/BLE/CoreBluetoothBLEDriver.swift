@@ -14,6 +14,13 @@
 //  GATT server exposes: RX (write), TX (notify), Identity (read)
 //  GATT client: scans for service UUID, connects, discovers, enables notifications
 //
+//  tvOS, visionOS and watchOS are client only. Apple's CBPeripheralManager
+//  documentation says those platforms can't advertise, and the SDK does not
+//  offer its initializers there. The server half is compiled for iOS (with
+//  Catalyst) and macOS, and everywhere else the driver scans and dials out but
+//  never accepts a connection. Two client-only devices can't reach each other
+//  over this mesh; each can reach an iPhone, iPad or Mac.
+//
 
 #if canImport(CoreBluetooth)
 import Foundation
@@ -26,6 +33,76 @@ private func bleDiag(_ message: String) {
     bleDiagLogger.notice("[BLE_DRV] \(message, privacy: .public)")
 }
 
+// MARK: - Shared managers
+
+/// The one central and one peripheral manager the mesh uses for the life of
+/// the process. On a client-only platform (see the file header) there is only
+/// the central.
+///
+/// The central carries the restore identifier "com.columba.bleMeshCentral",
+/// and iOS allows only one live manager per restore identifier. Turning Nearby
+/// off and on used to build a new driver, and with it a second central on the
+/// same identifier, while the first was still alive. The new one never reached
+/// `.poweredOn`, so the mesh failed after its 3 s wait with "Bluetooth central
+/// not ready" until Hail was relaunched (#235). Every driver now adopts these
+/// managers instead of creating its own.
+enum SharedManagers {
+    static let queue = DispatchQueue(label: "net.reticulum.ble.driver", qos: .userInitiated)
+    static let restoreIdentifier = "com.columba.bleMeshCentral"
+
+    private static let lock = NSLock()
+    private static var central: CBCentralManager?
+    #if os(iOS) || os(macOS)
+    private static var peripheral: CBPeripheralManager?
+    #endif
+
+    #if os(iOS) || os(macOS)
+    /// Hand the managers to `delegate`, creating them on first use.
+    /// `adopted` is true when they already existed, which means their state
+    /// callbacks have already fired.
+    static func adopt(
+        delegate: CBCentralManagerDelegate & CBPeripheralManagerDelegate
+    ) -> (central: CBCentralManager, peripheral: CBPeripheralManager, adopted: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let central, let peripheral {
+            queue.sync {
+                central.delegate = delegate
+                peripheral.delegate = delegate
+            }
+            return (central, peripheral, true)
+        }
+        let newCentral = CBCentralManager(
+            delegate: delegate,
+            queue: queue,
+            options: [CBCentralManagerOptionRestoreIdentifierKey: restoreIdentifier]
+        )
+        let newPeripheral = CBPeripheralManager(delegate: delegate, queue: queue)
+        central = newCentral
+        peripheral = newPeripheral
+        return (newCentral, newPeripheral, false)
+    }
+    #else
+    /// The client-only version: hand the central to `delegate`, creating it on
+    /// first use.
+    static func adopt(delegate: CBCentralManagerDelegate) -> (central: CBCentralManager, adopted: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let central {
+            queue.sync { central.delegate = delegate }
+            return (central, true)
+        }
+        let newCentral = CBCentralManager(
+            delegate: delegate,
+            queue: queue,
+            options: [CBCentralManagerOptionRestoreIdentifierKey: restoreIdentifier]
+        )
+        central = newCentral
+        return (newCentral, false)
+    }
+    #endif
+}
+
 // MARK: - CoreBluetooth BLE Driver
 
 /// iOS CoreBluetooth implementation of the BLE mesh driver.
@@ -36,10 +113,16 @@ private func bleDiag(_ message: String) {
 /// remote peripherals advertising the same service.
 public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Sendable {
 
+    /// How long a central whose connection we closed must wait before a
+    /// non-identity write opens a new handshake. An identity write always does.
+    static let closedCentralRetryDelay: TimeInterval = 60
+
+
     // MARK: - Properties
 
     private let identityHash: Data  // 16-byte local identity
     private var centralManager: CBCentralManager!
+    #if os(iOS) || os(macOS)
     private var peripheralManager: CBPeripheralManager!
 
     // GATT service and characteristics (peripheral side)
@@ -47,14 +130,18 @@ public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Senda
     private var txCharacteristic: CBMutableCharacteristic?
     private var rxCharacteristic: CBMutableCharacteristic?
     private var identityCharacteristic: CBMutableCharacteristic?
+    #endif
 
     // Connected peripherals (central side)
     private var discoveredPeripherals: [String: CBPeripheral] = [:]
     private var connectedPeripherals: [String: CBPeripheral] = [:]
     private var peripheralConnections: [String: CoreBluetoothPeerConnection] = [:]
 
-    // Connected centrals (peripheral side)
+    // Connected centrals (peripheral side). Always empty where the platform
+    // can't advertise.
+    #if os(iOS) || os(macOS)
     private var subscribedCentrals: [String: CBCentral] = [:]
+    #endif
     private var centralConnections: [String: CoreBluetoothPeerConnection] = [:]
 
     // Async stream continuations
@@ -68,12 +155,15 @@ public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Senda
     private var peripheralReady = false
     private var _isRunning = false
     private var pendingConnect: [String: CheckedContinuation<any BLEPeerConnection, Error>] = [:]
-    private var pendingRssi: [String: CheckedContinuation<Int, Error>] = [:]
+    private var pendingRssi: [String: PendingReply<Int>] = [:]
 
     private let logger = Logger(subsystem: "net.reticulum", category: "CoreBluetoothBLEDriver")
 
-    // Dispatch queue for CoreBluetooth delegates
-    private let bleQueue = DispatchQueue(label: "net.reticulum.ble.driver", qos: .userInitiated)
+    // Dispatch queue for CoreBluetooth delegates. Shared by every driver in
+    // the process, because the managers it serves are shared (see
+    // `SharedManagers`) and a manager always calls back on the queue it was
+    // created with.
+    private let bleQueue = SharedManagers.queue
 
     // MARK: - Init
 
@@ -85,12 +175,31 @@ public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Senda
         self.identityHash = identityHash
         super.init()
 
-        centralManager = CBCentralManager(
-            delegate: self,
-            queue: bleQueue,
-            options: [CBCentralManagerOptionRestoreIdentifierKey: "com.columba.bleMeshCentral"]
-        )
-        peripheralManager = CBPeripheralManager(delegate: self, queue: bleQueue)
+        let managers = SharedManagers.adopt(delegate: self)
+        centralManager = managers.central
+        #if os(iOS) || os(macOS)
+        peripheralManager = managers.peripheral
+        #endif
+
+        // A manager reports its state once, when it is created. One adopted
+        // from an earlier driver is already powered on and will say nothing
+        // more until the radio changes, so read its state now instead of
+        // waiting for a callback that never comes (#235).
+        if managers.adopted {
+            bleQueue.sync {
+                lock.lock()
+                centralReady = centralManager.state == .poweredOn
+                #if os(iOS) || os(macOS)
+                peripheralReady = peripheralManager.state == .poweredOn
+                #endif
+                lock.unlock()
+            }
+            #if os(iOS) || os(macOS)
+            bleDiag("Adopted existing managers: central=\(centralManager.state.rawValue) peripheral=\(peripheralManager.state.rawValue)")
+            #else
+            bleDiag("Adopted existing central: \(centralManager.state.rawValue)")
+            #endif
+        }
     }
 
     // MARK: - BLEDriver Protocol
@@ -127,6 +236,7 @@ public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Senda
     }()
 
     public func startAdvertising() async throws {
+        #if os(iOS) || os(macOS)
         bleDiag("startAdvertising() called, peripheralReady=\(peripheralReady)")
         if !peripheralReady {
             bleDiag("Waiting up to 3s for peripheral manager...")
@@ -154,10 +264,18 @@ public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Senda
         lock.withLock { _isRunning = true }
 
         bleDiag("Advertising started for service \(BLEMeshConstants.serviceUUIDString)")
+        #else
+        // Not an error: `BLEInterface.connect()` advertises first and gives up
+        // on a throw, which would also cost this device the half that works.
+        lock.withLock { _isRunning = true }
+        bleDiag("This platform can't advertise; scanning only")
+        #endif
     }
 
     public func stopAdvertising() async {
+        #if os(iOS) || os(macOS)
         peripheralManager.stopAdvertising()
+        #endif
         logger.info("BLE advertising stopped")
     }
 
@@ -263,7 +381,8 @@ public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Senda
             // removes the connection directly and never calls it, so a sender
             // parked on a peer we are deliberately dropping would otherwise
             // wait out its deadline.
-            peripheralConnections.removeValue(forKey: address)?.grantSendCredit()
+            peripheralConnections.removeValue(forKey: address)?.handleDisconnection()
+            failPendingRequests(address: address)
             connectedPeripherals.removeValue(forKey: address)
         }
     }
@@ -272,7 +391,9 @@ public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Senda
         // Synchronize dictionary cleanup with bleQueue to avoid races with CB callbacks
         bleQueue.sync {
             centralManager.stopScan()
+            #if os(iOS) || os(macOS)
             peripheralManager.stopAdvertising()
+            #endif
 
             for (_, peripheral) in connectedPeripherals {
                 centralManager.cancelPeripheralConnection(peripheral)
@@ -281,22 +402,30 @@ public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Senda
             connectedPeripherals.removeAll()
             peripheralConnections.removeAll()
             discoveredPeripherals.removeAll()
+            #if os(iOS) || os(macOS)
             subscribedCentrals.removeAll()
+            #endif
             centralConnections.removeAll()
 
+            #if os(iOS) || os(macOS)
             // Remove service so the next driver can add it fresh
             peripheralManager.removeAllServices()
+            #endif
         }
 
         discoveredPeersContinuation?.finish()
         incomingConnectionsContinuation?.finish()
         connectionLostContinuation?.finish()
 
-        // Release managers so CoreBluetooth can clean up before a new driver
-        // creates fresh ones. Without this, the new driver's CBCentralManager
-        // sees a "resetting" state while the old one is still being torn down.
-        centralManager.delegate = nil
-        peripheralManager.delegate = nil
+        // Detach from the managers; they stay alive in `SharedManagers` for the
+        // next driver. Only clear the delegate if it is still us, in case a
+        // newer driver adopted them before this teardown finished.
+        bleQueue.sync {
+            if centralManager.delegate === self { centralManager.delegate = nil }
+            #if os(iOS) || os(macOS)
+            if peripheralManager.delegate === self { peripheralManager.delegate = nil }
+            #endif
+        }
 
         lock.lock()
         centralReady = false
@@ -309,6 +438,7 @@ public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Senda
 
     // MARK: - GATT Service Setup
 
+    #if os(iOS) || os(macOS)
     private func setupGATTService() {
         // TX: notify (peripheral sends data to central)
         let tx = CBMutableCharacteristic(
@@ -343,6 +473,7 @@ public final class CoreBluetoothBLEDriver: NSObject, BLEDriver, @unchecked Senda
 
         peripheralManager.add(service)
     }
+    #endif
 }
 
 // MARK: - CBCentralManagerDelegate
@@ -447,6 +578,7 @@ extension CoreBluetoothBLEDriver: CBCentralManagerDelegate {
         if let conn = peripheralConnections.removeValue(forKey: address) {
             conn.handleDisconnection()
         }
+        failPendingRequests(address: address)
 
         connectionLostContinuation?.yield(address)
 
@@ -505,6 +637,10 @@ extension CoreBluetoothBLEDriver: CBPeripheralDelegate {
             return
         }
 
+        lock.lock()
+        let isConnecting = pendingConnect[address] != nil
+        lock.unlock()
+
         var txChar: CBCharacteristic?
         var rxChar: CBCharacteristic?
         var identityChar: CBCharacteristic?
@@ -526,6 +662,21 @@ extension CoreBluetoothBLEDriver: CBPeripheralDelegate {
             } else {
                 lock.unlock()
             }
+            return
+        }
+
+        // A link already in use whose remote app restarted: carry on with the
+        // new characteristics, and name ourselves, because the new process has
+        // no record of this link and ignores it until we do.
+        if !isConnecting, let current = peripheralConnections[address] {
+            guard !current.isClosed, current.isStale || !current.writes(to: rx) else { return }
+            current.adopt(txCharacteristic: tx, rxCharacteristic: rx, identityCharacteristic: ident)
+            peripheral.setNotifyValue(true, for: tx)
+            peripheral.writeValue(identityHash, for: rx, type: .withResponse)
+            // Still in the first exchange: its read went to the old service.
+            if current.identity == nil { peripheral.readValue(for: ident) }
+            bleDiag("Found the mesh service again on \(address.prefix(8)); wrote our identity")
+            BLEMeshDiagnostics.emit("Found the mesh service again on \(address.prefix(8)) after it changed; named ourselves")
             return
         }
 
@@ -595,24 +746,40 @@ extension CoreBluetoothBLEDriver: CBPeripheralDelegate {
         }
     }
 
+    /// The remote's services changed, which they do when its app restarts: iOS
+    /// removes the old process's service and the new one publishes its own, on
+    /// the same Bluetooth link. The characteristics we hold no longer work, and
+    /// writes without response to them are lost without an error, so look the
+    /// service up again. If it isn't back yet, the next change reports it.
+    ///
+    /// The link is kept. Cancelling it would put the peer's address on the
+    /// reconnect back-off, and the wait would only move there.
+    public func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        let address = peripheral.identifier.uuidString
+        let lostMesh = invalidatedServices.contains { $0.uuid == BLEMeshConstants.serviceUUID }
+        bleDiag("didModifyServices for \(address.prefix(8)), mesh service invalidated=\(lostMesh)")
+        guard let connection = peripheralConnections[address], !connection.isClosed else { return }
+        if lostMesh { connection.markStale() }
+        guard connection.isStale else { return }
+        peripheral.discoverServices([BLEMeshConstants.serviceUUID])
+    }
+
+    /// Only identity writes ask for an answer, so this is where a failed one shows.
+    public func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard let error else { return }
+        let address = peripheral.identifier.uuidString
+        bleDiag("Write to \(address.prefix(8)) failed: \(error.localizedDescription)")
+        BLEMeshDiagnostics.emit("Identity write to \(address.prefix(8)) failed: \(error.localizedDescription)")
+    }
+
     public func peripheral(
         _ peripheral: CBPeripheral,
         didReadRSSI RSSI: NSNumber,
         error: Error?
     ) {
         let address = peripheral.identifier.uuidString
-
-        lock.lock()
-        if let cont = pendingRssi.removeValue(forKey: address) {
-            lock.unlock()
-            if let error = error {
-                cont.resume(throwing: error)
-            } else {
-                cont.resume(returning: RSSI.intValue)
-            }
-        } else {
-            lock.unlock()
-        }
+        let reply = lock.withLock { pendingRssi[address] }
+        reply?.resolve(error.map { .failure($0) } ?? .success(RSSI.intValue))
     }
 }
 
@@ -632,6 +799,7 @@ extension CoreBluetoothBLEDriver {
 
 // MARK: - CBPeripheralManagerDelegate
 
+#if os(iOS) || os(macOS)
 extension CoreBluetoothBLEDriver: CBPeripheralManagerDelegate {
 
     /// The GATT server's transmit queue has drained. Wake every parked sender.
@@ -678,9 +846,21 @@ extension CoreBluetoothBLEDriver: CBPeripheralManagerDelegate {
                 bleDiag("didReceiveWrite from \(centralId.prefix(8)), \(data.count) bytes, existing=\(centralConnections[centralId] != nil), hex=\(data.prefix(32).map { String(format: "%02x", $0) }.joined())")
 
                 // Route to appropriate connection
-                if let conn = centralConnections[centralId] {
+                if let conn = centralConnections[centralId], !conn.isClosed {
                     conn.handleReceivedData(data)
+                } else if let closed = centralConnections[centralId],
+                          data.count != 16,
+                          let closedAt = closed.closedAt,
+                          Date().timeIntervalSince(closedAt) < Self.closedCentralRetryDelay {
+                    // A central whose handshake just failed keeps writing data
+                    // (keepalives) without an identity. Re-opening a 30 s
+                    // handshake on every write only floods the log; wait, unless
+                    // the write is an identity, which is the re-assert path.
                 } else {
+                    // Unknown central, or one whose connection we closed (a
+                    // failed handshake, or a link dual-dedup dropped). Its
+                    // writes still arrive, so give it a fresh connection and a
+                    // fresh handshake rather than a dead stream (#117).
                     // New central writing to us — create connection for handshake
                     bleDiag("New incoming central \(centralId.prefix(8)) — creating connection")
                     let conn = CoreBluetoothPeerConnection(
@@ -740,6 +920,7 @@ extension CoreBluetoothBLEDriver: CBPeripheralManagerDelegate {
         connectionLostContinuation?.yield(centralId)
     }
 }
+#endif
 
 // MARK: - RSSI Reading Support
 
@@ -752,16 +933,21 @@ extension CoreBluetoothBLEDriver {
             throw InterfaceError.notConnected
         }
 
-        return try await withCheckedThrowingContinuation { [weak self] continuation in
-            guard let self = self else {
-                continuation.resume(throwing: InterfaceError.notConnected)
-                return
-            }
-            self.lock.lock()
-            self.pendingRssi[address] = continuation
-            self.lock.unlock()
-            peripheral.readRSSI()
+        let reply = lock.withLock {
+            let reply = pendingRssi[address] ?? PendingReply<Int>()
+            pendingRssi[address] = reply
+            return reply
         }
+        return try await reply.wait { peripheral.readRSSI() }
+    }
+
+    /// The link is gone, so no callback will answer what is still waiting on it.
+    private func failPendingRequests(address: String) {
+        let (connect, rssi) = lock.withLock {
+            (pendingConnect.removeValue(forKey: address), pendingRssi.removeValue(forKey: address))
+        }
+        connect?.resume(throwing: InterfaceError.connectionFailed(underlying: "Disconnected during setup"))
+        rssi?.resolve(.failure(InterfaceError.notConnected))
     }
 }
 
@@ -779,14 +965,21 @@ final class CoreBluetoothPeerConnection: BLEPeerConnection, @unchecked Sendable 
 
     // Central-side properties (we are the GATT client)
     private var peripheral: CBPeripheral?
+    // The characteristics are replaced on `bleQueue` when the remote's app
+    // restarts, while senders read them elsewhere, so they go through `lock`.
     private var remoteTxChar: CBCharacteristic?
-    private var remoteRxChar: CBCharacteristic?
-    private var remoteIdentityChar: CBCharacteristic?
+    private var _remoteRxChar: CBCharacteristic?
+    private var _remoteIdentityChar: CBCharacteristic?
+    private var _isStale = false
+    private var remoteRxChar: CBCharacteristic? { lock.withLock { _remoteRxChar } }
+    private var remoteIdentityChar: CBCharacteristic? { lock.withLock { _remoteIdentityChar } }
 
     // Peripheral-side properties (we are the GATT server)
+    #if os(iOS) || os(macOS)
     private var central: CBCentral?
     private var peripheralMgr: CBPeripheralManager?
     private var localTxChar: CBMutableCharacteristic?
+    #endif
 
     // Fragment stream
     private var fragmentContinuation: AsyncStream<Data>.Continuation?
@@ -797,7 +990,7 @@ final class CoreBluetoothPeerConnection: BLEPeerConnection, @unchecked Sendable 
     }()
 
     private let lock = NSLock()
-    private var pendingIdentityRead: CheckedContinuation<Data, Error>?
+    private let pendingIdentityRead = PendingReply<Data>()
 
     /// The driver whose delegate receives `didReadRSSI`.
     ///
@@ -833,11 +1026,12 @@ final class CoreBluetoothPeerConnection: BLEPeerConnection, @unchecked Sendable 
         self.address = address
         self.peripheral = peripheral
         self.remoteTxChar = txCharacteristic
-        self.remoteRxChar = rxCharacteristic
-        self.remoteIdentityChar = identityCharacteristic
+        self._remoteRxChar = rxCharacteristic
+        self._remoteIdentityChar = identityCharacteristic
         self.mtu = mtu
     }
 
+    #if os(iOS) || os(macOS)
     /// Peripheral-side init (a remote central connected to us).
     init(
         address: String,
@@ -854,6 +1048,7 @@ final class CoreBluetoothPeerConnection: BLEPeerConnection, @unchecked Sendable 
         self.localTxChar = txCharacteristic
         self.mtu = mtu
     }
+    #endif
 
     /// Write one fragment, pacing against CoreBluetooth's transmit queue rather
     /// than firing into a full one.
@@ -900,7 +1095,10 @@ final class CoreBluetoothPeerConnection: BLEPeerConnection, @unchecked Sendable 
                 await awaitSendCredit(since: attempts == 0 ? generation : creditGeneration())
                 attempts += 1
             }
-        } else if let central = central, let peripheralMgr = peripheralMgr, let txChar = localTxChar {
+            return
+        }
+        #if os(iOS) || os(macOS)
+        if let central = central, let peripheralMgr = peripheralMgr, let txChar = localTxChar {
             // Here a false return IS the failed call the callback is documented
             // against, so waiting after one is exactly the prescribed recovery.
             var attempts = 0
@@ -917,9 +1115,9 @@ final class CoreBluetoothPeerConnection: BLEPeerConnection, @unchecked Sendable 
                 if Task.isCancelled { throw CancellationError() }
                 await awaitSendCredit(since: generation)
             }
-        } else {
-            throw InterfaceError.notConnected
         }
+        #endif
+        throw InterfaceError.notConnected
     }
 
     /// How many times one fragment will wait for credit before giving up.
@@ -1004,12 +1202,7 @@ final class CoreBluetoothPeerConnection: BLEPeerConnection, @unchecked Sendable 
             throw InterfaceError.connectionFailed(underlying: "No identity characteristic (peripheral-side)")
         }
 
-        return try await withCheckedThrowingContinuation { [weak self] continuation in
-            self?.lock.lock()
-            self?.pendingIdentityRead = continuation
-            self?.lock.unlock()
-            peripheral.readValue(for: identityChar)
-        }
+        return try await pendingIdentityRead.wait { peripheral.readValue(for: identityChar) }
     }
 
     func writeIdentity(_ identity: Data) async throws {
@@ -1038,7 +1231,37 @@ final class CoreBluetoothPeerConnection: BLEPeerConnection, @unchecked Sendable 
     }
 
     func close() {
+        lock.lock(); _isClosed = true; _closedAt = Date(); lock.unlock()
         fragmentContinuation?.finish()
+    }
+
+    private var _isClosed = false
+    private var _closedAt: Date?
+
+    /// When `close()` ran, for the driver's retry back-off.
+    var closedAt: Date? { lock.lock(); defer { lock.unlock() }; return _closedAt }
+
+    /// True once `close()` has run. A peripheral-side close can't drop the
+    /// remote central, so the driver uses this to start a fresh connection the
+    /// next time that central writes, instead of feeding a finished stream.
+    var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return _isClosed }
+
+    /// True from the moment the remote's mesh service is reported gone until it
+    /// has been found again.
+    var isStale: Bool { lock.withLock { _isStale } }
+
+    func writes(to characteristic: CBCharacteristic) -> Bool { remoteRxChar === characteristic }
+
+    func markStale() { lock.withLock { _isStale = true } }
+
+    /// Use the characteristics of a mesh service that was published again.
+    func adopt(txCharacteristic: CBCharacteristic, rxCharacteristic: CBCharacteristic, identityCharacteristic: CBCharacteristic) {
+        lock.withLock {
+            remoteTxChar = txCharacteristic
+            _remoteRxChar = rxCharacteristic
+            _remoteIdentityChar = identityCharacteristic
+            _isStale = false
+        }
     }
 
     // MARK: - Internal Callbacks
@@ -1048,26 +1271,17 @@ final class CoreBluetoothPeerConnection: BLEPeerConnection, @unchecked Sendable 
     }
 
     func handleIdentityRead(_ data: Data) {
-        lock.lock()
-        let cont = pendingIdentityRead
-        pendingIdentityRead = nil
-        lock.unlock()
-
         identity = data
-        cont?.resume(returning: data)
+        pendingIdentityRead.resolve(.success(data))
     }
 
     func handleIdentityReadError(_ error: Error) {
-        lock.lock()
-        let cont = pendingIdentityRead
-        pendingIdentityRead = nil
-        lock.unlock()
-
-        cont?.resume(throwing: error)
+        pendingIdentityRead.resolve(.failure(error))
     }
 
     func handleDisconnection() {
         fragmentContinuation?.finish()
+        pendingIdentityRead.resolve(.failure(InterfaceError.notConnected))
         // Release anything parked waiting for transmit credit. The peer is
         // gone, so no ready callback is coming for it, and without this each
         // parked fragment sits out its full deadline — up to the whole attempt

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Bytes an interface has carried, shared by a parent interface and the
-/// per-peer sub-interfaces it spawns (AutoInterface, MPC), the way Python's
+/// per-peer sub-interfaces it spawns (AutoInterface, MPC, BLE), the way Python's
 /// `AutoInterfacePeer` adds to its owner's `txb`/`rxb`. Lock-protected so a
 /// peer actor can add without hopping to its parent.
 public final class InterfaceByteCounter: @unchecked Sendable {

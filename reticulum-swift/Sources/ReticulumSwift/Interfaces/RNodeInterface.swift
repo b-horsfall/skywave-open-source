@@ -199,6 +199,12 @@ public final class RNodeRadioStats: @unchecked Sendable {
     /// Interference level in dBm, or nil when the radio reports none.
     public var interference: Double? { lock.withLock { fresh(_interference, channelAt) } }
 
+    /// When the radio last sent its channel report, and its battery report.
+    /// A reader needs the first to tell "no interference" from "no report":
+    /// `interference` is nil for both.
+    public var channelReportAt: Date? { lock.withLock { channelAt } }
+    public var batteryReportAt: Date? { lock.withLock { batteryAt } }
+
     /// Bytes carried since this interface came up.
     ///
     /// Not subject to the freshness window: a total is still true when the
@@ -224,6 +230,59 @@ public final class RNodeRadioStats: @unchecked Sendable {
             if let snr { _snr = snr }
             signalAt = Date()
         }
+    }
+
+    // MARK: Temperature and channel access (kept since 17 Dec; dropped before)
+
+    private var _temperature: Double?
+    private var temperatureAt: Date?
+    private var _contention: Contention?
+    private var _contentionAt: Date?
+
+    /// The radio's contention window, as its CSMA reports it: a band 1...4
+    /// that rises with airtime, and the window of slots in that band.
+    public struct Contention: Sendable, Equatable {
+        public let band: Int
+        public let windowMin: Int
+        public let windowMax: Int
+        public init(band: Int, windowMin: Int, windowMax: Int) {
+            self.band = band
+            self.windowMin = windowMin
+            self.windowMax = windowMax
+        }
+    }
+
+    /// The radio's board temperature in °C. Only boards with a power chip
+    /// send it, alongside the battery; nil everywhere else.
+    public var temperature: Double? { lock.withLock { fresh(_temperature, temperatureAt) } }
+
+    /// Sent only when the band changes, so it isn't expired: the last one
+    /// stands until the next, and `contentionAt` says how old it is.
+    public var contention: Contention? { lock.withLock { _contention } }
+    public var contentionAt: Date? { lock.withLock { _contentionAt } }
+
+    public func setTemperature(_ celsius: Double?) {
+        lock.withLock { _temperature = celsius; temperatureAt = Date() }
+    }
+
+    public func setContention(_ value: Contention?) {
+        lock.withLock { _contention = value; _contentionAt = Date() }
+    }
+
+    /// CMD_STAT_TEMP: one byte, °C + 120 (firmware `PMU_TEMP_OFFSET`). The
+    /// Python reference keeps -30...90 and treats the rest as no reading.
+    public static func decodeTemperature(_ payload: Data) -> Double? {
+        guard let byte = payload.first else { return nil }
+        let celsius = Int(byte) - 120
+        return (-30...90).contains(celsius) ? Double(celsius) : nil
+    }
+
+    /// CMD_STAT_CSMA: three bytes, band, window minimum, window maximum
+    /// (firmware `kiss_indicate_csma_stats`, Python `r_csma_cw_*`).
+    public static func decodeContention(_ payload: Data) -> Contention? {
+        guard payload.count >= 3 else { return nil }
+        let p = Array(payload.prefix(3))
+        return Contention(band: Int(p[0]), windowMin: Int(p[1]), windowMax: Int(p[2]))
     }
 
     public func setBattery(percent: Double?, rawState: UInt8?) {
@@ -282,6 +341,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
 
     /// Hardware MTU — matches Python RNodeInterface.HW_MTU
     public var hwMtu: Int { 508 }
+    public var isLowBandwidth: Bool { true }
 
     /// Live readings from the radio. See `RNodeRadioStats`.
     public nonisolated let radioStats = RNodeRadioStats()
@@ -399,6 +459,14 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
     /// Used by the reconnect loop to wait for configure to complete before retrying,
     /// preventing a new BLETransport from being created mid-configure.
     private var isConfiguring: Bool = false
+
+    /// Which `configureDevice()` is current. A configure sleeps for seconds at a
+    /// time, so the link it belongs to can be dropped or replaced underneath it.
+    /// One that finds this has moved on must not touch the newer connection.
+    private var configureRun: UInt64 = 0
+
+    /// Stands in for the real bearer in tests. See `useTransport(_:)`.
+    private var transportFactory: (() -> Transport)?
 
     /// Total bytes sent through this interface
     public private(set) var bytesSent: UInt64 = 0
@@ -678,6 +746,8 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
     /// State transitions to disconnected.
     public func disconnect() async {
         autoReconnect = false
+        configureRun &+= 1
+        isConfiguring = false
 
         // Cancel any ongoing reconnection
         reconnectTask?.cancel()
@@ -743,7 +813,17 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
 
             logger.error("[RNODE] Sending directly via transport (\(data.count, privacy: .public) bytes)")
             // KISS-frame and send through transport
-            try await sendViaTransport(data)
+            do {
+                try await sendViaTransport(data)
+            } catch {
+                // Nothing else gives the send path back after a failure, so
+                // without this every later packet queues until the radio is
+                // reconnected. Only while the link is still up: if it has gone,
+                // the queue is kept for the drain that follows the reconnect
+                // rather than spent on writes that cannot succeed.
+                if online, transport?.state == .connected { processQueue() }
+                throw error
+            }
             logger.error("[RNODE] sendViaTransport completed OK")
             bytesSent += UInt64(data.count)
             radioStats.setCounters(sent: bytesSent, received: bytesReceived)
@@ -789,6 +869,12 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
         }
     }
 
+    /// Use this transport instead of the one `config.type` calls for. For tests,
+    /// which cannot make a real radio fail on demand. Call before `connect()`.
+    func useTransport(_ factory: @escaping () -> Transport) {
+        transportFactory = factory
+    }
+
     /// Build the raw byte transport this interface's `config.type` calls for.
     ///
     /// The only thing that differs between an RNode on BLE and one on WiFi:
@@ -798,6 +884,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
     ///   cannot provide. `init` already rejects that case, so it is unreachable
     ///   in practice and is handled rather than force-unwrapped.
     private func makeUnderlyingTransport() -> Transport? {
+        if let transportFactory { return transportFactory() }
         if config.type == .rnodeSerial {
             #if canImport(Darwin)
             logger.error("[RNODE] setupTransport: opening \(self.config.host, privacy: .public)")
@@ -939,14 +1026,17 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
 
         case .connected:
             // Transport is up - now run firmware detect and config.
+            // `reconnectAttempt` is left alone: a radio that accepts the link and
+            // then fails its handshake has to keep backing off, and a loop that
+            // succeeds clears the count itself.
             clearConnectingSupervision()
-            reconnectAttempt = 0
             encryptionTimeouts = 0
             lastErrorDescription = nil
             await configureDevice()
             // If configure didn't succeed (link dropped mid-configure, or detect failed),
             // start the reconnect loop now that isConfiguring has been cleared by defer.
-            if state != .connected && autoReconnect {
+            // Unless a newer configure has taken over, which will do the same.
+            if !isConfiguring && state != .connected && autoReconnect {
                 await startReconnectLoop()
             }
 
@@ -1005,6 +1095,10 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
                 // one says why it will not be tried again, and what fixes it.
                 emitDiagnostic("[RNODE] \(config.host) stopped: \(lastErrorDescription ?? error.localizedDescription)")
                 autoReconnect = false
+                // So a configure still running can't replace the sentence above
+                // with its own failure.
+                configureRun &+= 1
+                isConfiguring = false
                 staleBond = true
                 online = false
                 interfaceReady = false
@@ -1085,8 +1179,10 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
     /// 5. If radioConfig set: initialize radio and validate
     /// 6. Transition to connected state
     private func configureDevice() async {
+        configureRun &+= 1
+        let run = configureRun
         isConfiguring = true
-        defer { isConfiguring = false }
+        defer { if run == configureRun { isConfiguring = false } }
         logger.error("[RNODE] configureDevice() starting")
 
         // Wait for RNode firmware to initialize after the transport comes up.
@@ -1096,6 +1192,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
         // own detect command during this delay. We reset AFTER the delay.
         logger.error("[RNODE] Waiting 2s for firmware init...")
         try? await Task.sleep(nanoseconds: 2_000_000_000)
+        guard run == configureRun else { return }
 
         // Reset state AFTER the delay to clear any stale probe responses
         resetRadioState()
@@ -1126,10 +1223,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
                 logger.error("[RNODE] Detect handshake sent OK")
             } catch {
                 logger.error("[RNODE] Detect handshake FAILED: \(error.localizedDescription, privacy: .public)")
+                guard run == configureRun else { return }
                 if detectAttempt >= maxDetectAttempts {
                     lastErrorDescription = "Detect handshake failed: \(error.localizedDescription)"
                     notifyError(RNodeError.detectFailed)
-                    await disconnect()
+                    await dropLinkAndRetry()
                     return
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -1158,11 +1256,13 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
             }
         }
 
+        guard run == configureRun else { return }
+
         if !detected || majVersion == 0 {
             logger.error("[RNODE] Detect FAILED after \(maxDetectAttempts, privacy: .public) attempts: detected=\(self.detected, privacy: .public) fw=\(self.majVersion, privacy: .public).\(self.minVersion, privacy: .public)")
             lastErrorDescription = "RNode did not respond to detect handshake"
             notifyError(RNodeError.detectFailed)
-            await disconnect()
+            await dropLinkAndRetry()
             return
         }
 
@@ -1190,10 +1290,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
                 try await validateRadioState()
                 logger.error("[RNODE] Radio validation passed")
             } catch {
+                guard run == configureRun else { return }
                 logger.error("[RNODE] Radio config FAILED: \(error.localizedDescription, privacy: .public)")
                 lastErrorDescription = "Radio configuration failed: \(error.localizedDescription)"
                 notifyError(error)
-                await disconnect()
+                await dropLinkAndRetry()
                 return
             }
         } else {
@@ -1210,6 +1311,9 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
             // Non-fatal — RNode may not have a display, or display may not support framebuffer
             logger.error("[RNODE] Framebuffer logo failed (non-fatal): \(error.localizedDescription, privacy: .public)")
         }
+
+        // The display write takes long enough for the link to go meanwhile.
+        guard run == configureRun else { return }
 
         // Go online now that display is set up
         interfaceReady = true
@@ -1781,10 +1885,20 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
         case RNodeConstants.CMD_RESET:
             handleCmdReset(payload)
 
-        // Commands not relevant to v1.1 (log and ignore)
+        // Sent by the radio on its own; Hail asks for neither. Kept for
+        // Instruments, read-only.
+        case RNodeConstants.CMD_STAT_TEMP:
+            radioStats.setTemperature(RNodeRadioStats.decodeTemperature(payload))
+
+        case RNodeConstants.CMD_STAT_CSMA:
+            if let contention = RNodeRadioStats.decodeContention(payload) {
+                radioStats.setContention(contention)
+            }
+
+        // Commands not relevant to v1.1 (log and ignore). PHYPRM (symbol
+        // time, preamble, CSMA slot, DIFS) is config the radio echoes; not
+        // kept until something shows it.
         case RNodeConstants.CMD_STAT_PHYPRM,
-             RNodeConstants.CMD_STAT_CSMA,
-             RNodeConstants.CMD_STAT_TEMP,
              RNodeConstants.CMD_FB_READ,
              RNodeConstants.CMD_DISP_READ,
              RNodeConstants.CMD_RANDOM:
@@ -1959,10 +2073,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
 
         switch errorCode {
         case RNodeConstants.ERROR_INITRADIO:
-            // Disconnect on radio init failure
+            // Start over, as the reference does (`IOError("Radio initialisation
+            // failure")` ends its read loop and reopens the port).
             lastErrorDescription = "Radio initialization failed"
             notifyError(RNodeError.radioInitFailed)
-            Task { await disconnect() }
+            Task { await dropLinkAndRetry() }
 
         case RNodeConstants.ERROR_TXFAILED:
             // Log but stay connected
@@ -1995,8 +2110,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
         guard !payload.isEmpty else { return }
         // ESP32 reset detection (Python line 1127-1131)
         if payload[0] == 0xF8 && platform == RNodeConstants.PLATFORM_ESP32 && online {
+            // Dropping the link matters here. A serial port survives the reset,
+            // and `connect()` on a transport that is still up does nothing, so
+            // the radio would never be configured again.
             logger.warning("ESP32 reset detected, triggering reconnection")
-            Task { await startReconnectLoop() }
+            Task { await dropLinkAndRetry() }
         }
     }
 
@@ -2023,6 +2141,46 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
     }
 
     // MARK: - Reconnection Logic
+
+    /// Give up on this connection, but not on the radio.
+    ///
+    /// For a radio that accepts the link and then doesn't come up: it didn't
+    /// answer the handshake, or didn't take its settings. Those used to call
+    /// `disconnect()`, which turns `autoReconnect` off, so one bad start left the
+    /// radio dead until somebody reconnected it by hand. The reference treats
+    /// all of them as reasons to reopen the port and try again
+    /// (`RNodeInterface.py` `reconnect_port`).
+    ///
+    /// Two failures stay with `disconnect()` or its equivalent, because trying
+    /// again cannot fix them: firmware that is too old, and settings the radio
+    /// refuses outright. A stale pairing has its own stop in
+    /// `handleTransportStateChange`.
+    ///
+    /// The link has to be dropped first, since `connect()` does nothing on a
+    /// transport that is already up. The transport itself is kept, for the
+    /// reasons in `attemptReconnect`. One that is not up is left alone: it is
+    /// already finding its own way back. Queued packets are kept too.
+    private func dropLinkAndRetry() async {
+        guard autoReconnect else { return }
+
+        configureRun &+= 1
+        isConfiguring = false
+        stopKeepalive()
+        resetRadioState()
+
+        if let transport, transport.state == .connected {
+            transport.disconnect()
+        }
+
+        // Said here as well as in `startReconnectLoop`, which does nothing when
+        // a loop is already running. That loop takes `.connected` to mean it is
+        // finished.
+        if reconnectTask != nil {
+            reconnectAttempt = max(reconnectAttempt, 1)
+            await transitionState(to: .reconnecting(attempt: reconnectAttempt))
+        }
+        await startReconnectLoop()
+    }
 
     /// Start the reconnection loop.
     ///
@@ -2080,11 +2238,8 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
                 if Task.isCancelled { return }
 
                 // Check if configure succeeded
-                let currentState = await self.state
-                if currentState == .connected {
-                    await self.clearReconnectTask()
-                    return // Success!
-                }
+                if await self.finishReconnecting() { return } // Success!
+                if Task.isCancelled { return }
 
                 // Configure failed or timed out — retry
                 await self.incrementReconnectAttempt()
@@ -2306,10 +2461,14 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
         notifyStateChange()
     }
 
-    /// Clear the reconnection task reference.
-    private func clearReconnectTask() {
+    /// End the reconnection loop if the interface is up. The check and the
+    /// clearing are one step, so a link that drops in between cannot be left
+    /// with a finished loop that still looks like a running one.
+    private func finishReconnecting() -> Bool {
+        guard !Task.isCancelled, state == .connected else { return false }
         reconnectTask = nil
         reconnectAttempt = 0
+        return true
     }
 
     // MARK: - State Transition

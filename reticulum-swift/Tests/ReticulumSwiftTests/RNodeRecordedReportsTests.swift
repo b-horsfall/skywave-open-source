@@ -1,0 +1,112 @@
+import XCTest
+@testable import ReticulumSwift
+
+/// What a real RNode sent on 16 December 2026, read by this port and by the
+/// Python reference. The payloads are the radio's own bytes, repeats left out.
+/// The figures beside them are what `RNodeInterface.readLoop` in rns 1.6.2 made
+/// of the same bytes.
+final class RNodeRecordedReportsTests: XCTestCase {
+
+    /// Command, payload, and Python's figures. For 0x25: airtime short and
+    /// long, load short and long, ambient RSSI, noise floor, interference. For
+    /// 0x27: battery state and percent. For 0x29: temperature.
+    static let reports: [(command: UInt8, payload: [UInt8], python: [Double?])] = [
+        (0x27, [0x02, 0x61], [2, 97]),
+        (0x29, [0x9d], [37]),
+        (0x25, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x25, 0xff], [0, 0, 0, 0, -121, -120, nil]),
+        (0x25, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x26, 0xff], [0, 0, 0, 0, -121, -119, nil]),
+        (0x25, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x26, 0xff], [0, 0, 0, 0, -121, -119, nil]),
+        (0x25, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x26, 0xff], [0, 0, 0, 0, -121, -119, nil]),
+        (0x27, [0x02, 0x61], [2, 97]),
+        (0x29, [0x9e], [38]),
+        (0x25, [0x02, 0x56, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x26, 0x26, 0xff], [5.98, 0.02, 0, 0, -119, -119, nil]),
+        (0x25, [0x02, 0x56, 0x00, 0x02, 0x02, 0x56, 0x00, 0x01, 0x29, 0x26, 0xff], [5.98, 0.02, 5.98, 0.01, -116, -119, nil]),
+        (0x25, [0x02, 0x56, 0x00, 0x02, 0x02, 0x56, 0x00, 0x01, 0x24, 0x25, 0xff], [5.98, 0.02, 5.98, 0.01, -121, -120, nil]),
+        (0x25, [0x02, 0x56, 0x00, 0x02, 0x02, 0x9e, 0x00, 0x02, 0x24, 0x26, 0xff], [5.98, 0.02, 6.7, 0.02, -121, -119, nil]),
+        (0x25, [0x02, 0x56, 0x00, 0x02, 0x02, 0x9e, 0x00, 0x02, 0x24, 0x25, 0xff], [5.98, 0.02, 6.7, 0.02, -121, -120, nil]),
+        (0x27, [0x02, 0x61], [2, 97]),
+        (0x29, [0x9e], [38]),
+        (0x25, [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x30, 0x23, 0x36, 0xff], [0, 0.31, 0, 0.48, -122, -103, nil]),
+        (0x25, [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x30, 0x23, 0x36, 0xff], [0, 0.31, 0, 0.48, -122, -103, nil]),
+        (0x27, [0x02, 0x61], [2, 97]),
+        (0x29, [0xa7], [47]),
+        (0x25, [0x01, 0xa0, 0x00, 0x21, 0x00, 0x00, 0x00, 0x30, 0x25, 0x36, 0xff], [4.16, 0.33, 0, 0.48, -120, -103, nil]),
+        (0x25, [0x01, 0xa0, 0x00, 0x21, 0x01, 0xa0, 0x00, 0x31, 0x25, 0x36, 0xff], [4.16, 0.33, 4.16, 0.49, -120, -103, nil]),
+        (0x25, [0x01, 0xa0, 0x00, 0x21, 0x01, 0xa0, 0x00, 0x32, 0x24, 0x36, 0xff], [4.16, 0.33, 4.16, 0.5, -121, -103, nil]),
+        (0x25, [0x01, 0xa0, 0x00, 0x21, 0x01, 0xa0, 0x00, 0x32, 0x24, 0x36, 0xff], [4.16, 0.33, 4.16, 0.5, -121, -103, nil]),
+        (0x25, [0x01, 0xa0, 0x00, 0x21, 0x01, 0xa0, 0x00, 0x32, 0x24, 0x36, 0xff], [4.16, 0.33, 4.16, 0.5, -121, -103, nil]),
+        (0x27, [0x02, 0x61], [2, 97]),
+        (0x29, [0xa7], [47]),
+        (0x25, [0x01, 0xa0, 0x00, 0x21, 0x01, 0xa0, 0x00, 0x32, 0x24, 0x36, 0xff], [4.16, 0.33, 4.16, 0.5, -121, -103, nil]),
+        (0x25, [0x01, 0xa0, 0x00, 0x21, 0x01, 0xa0, 0x00, 0x32, 0x23, 0x36, 0xff], [4.16, 0.33, 4.16, 0.5, -122, -103, nil]),
+        (0x25, [0x01, 0xa0, 0x00, 0x21, 0x01, 0xa0, 0x00, 0x32, 0x24, 0x36, 0xff], [4.16, 0.33, 4.16, 0.5, -121, -103, nil]),
+        (0x25, [0x01, 0xa0, 0x00, 0x21, 0x01, 0xa0, 0x00, 0x32, 0x23, 0x36, 0xff], [4.16, 0.33, 4.16, 0.5, -122, -103, nil]),
+        (0x27, [0x02, 0x61], [2, 97]),
+        (0x29, [0xa7], [47]),
+        (0x25, [0x00, 0x00, 0x00, 0x21, 0x01, 0xa0, 0x00, 0x33, 0x24, 0x36, 0xff], [0, 0.33, 4.16, 0.51, -121, -103, nil]),
+        (0x25, [0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00, 0x33, 0x25, 0x36, 0xff], [0, 0.33, 0, 0.51, -120, -103, nil]),
+        (0x25, [0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00, 0x33, 0x25, 0x36, 0xff], [0, 0.33, 0, 0.51, -120, -103, nil]),
+        (0x27, [0x02, 0x60], [2, 96]),
+        (0x29, [0xa9], [49]),
+        (0x25, [0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x63, 0x3e, 0x3e, 0xff], [0, 0.65, 0, 0.99, -95, -95, nil]),
+        (0x25, [0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x63, 0x3e, 0x3e, 0xff], [0, 0.65, 0, 0.99, -95, -95, nil]),
+        (0x25, [0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x63, 0x3d, 0x3e, 0xff], [0, 0.65, 0, 0.99, -96, -95, nil]),
+        (0x25, [0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x63, 0x3f, 0x3e, 0xff], [0, 0.65, 0, 0.99, -94, -95, nil]),
+    ]
+
+    func testEveryReportReadsAsItDoesInPython() async throws {
+        let radio = ScriptedRadio()
+        let interface = try RNodeInterface(config: InterfaceConfig(
+            id: "rnode", name: "RNode", type: .rnodeTCP, enabled: true,
+            mode: .full, host: "scripted", port: 1
+        ))
+        await interface.useTransport { radio }
+        try await interface.configureRadio(RadioConfig(
+            frequency: 914_875_000, bandwidth: 125_000, txPower: 17,
+            spreadingFactor: 8, codingRate: 5
+        ))
+        try await interface.connect()
+        let up = await wait(15) { await interface.online }
+        XCTAssertTrue(up, "never came up")
+
+        let stats = interface.radioStats
+        for (index, report) in Self.reports.enumerated() {
+            let before = Date()
+            radio.say(report.command, report.payload)
+            let read: [Double?]
+            switch report.command {
+            case RNodeConstants.CMD_STAT_CHTM:
+                let arrived = await wait(5) { (stats.channelReportAt ?? .distantPast) >= before }
+                XCTAssertTrue(arrived, "report \(index) was not read")
+                read = [stats.airtimeShort, stats.airtimeLong, stats.channelLoadShort, stats.channelLoadLong,
+                        stats.ambientRssi, stats.noiseFloor, stats.interference]
+            case RNodeConstants.CMD_STAT_BAT:
+                let arrived = await wait(5) { (stats.batteryReportAt ?? .distantPast) >= before }
+                XCTAssertTrue(arrived, "report \(index) was not read")
+                read = [stats.batteryRawState.map(Double.init), stats.batteryPercent]
+            default:
+                let wanted = report.python[0]
+                _ = await wait(5) { stats.temperature == wanted }
+                read = [stats.temperature]
+            }
+            XCTAssertEqual(read.count, report.python.count)
+            for (ours, theirs) in zip(read, report.python) {
+                switch (ours, theirs) {
+                case (nil, nil): break
+                case (let ours?, let theirs?): XCTAssertEqual(ours, theirs, accuracy: 0.01, "report \(index)")
+                default: XCTFail("report \(index): Hail reads \(String(describing: ours)), Python \(String(describing: theirs))")
+                }
+            }
+        }
+        await interface.disconnect()
+    }
+
+    private func wait(_ seconds: TimeInterval, for condition: () async -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return await condition()
+    }
+}

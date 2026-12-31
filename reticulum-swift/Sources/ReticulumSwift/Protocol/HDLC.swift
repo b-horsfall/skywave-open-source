@@ -44,24 +44,39 @@ public enum HDLC {
     /// - Parameter data: Raw data to escape
     /// - Returns: Data with special bytes escaped
     public static func escape(_ data: Data) -> Data {
-        var result = Data()
-        result.reserveCapacity(data.count * 2) // Worst case: all special bytes
+        encoded(data, flagged: false)
+    }
 
-        for byte in data {
-            if byte == ESC {
-                // ESC (0x7D) -> ESC + (ESC XOR MASK) = 0x7D 0x5D
-                result.append(ESC)
-                result.append(ESC ^ ESC_MASK)
-            } else if byte == FLAG {
-                // FLAG (0x7E) -> ESC + (FLAG XOR MASK) = 0x7D 0x5E
-                result.append(ESC)
-                result.append(FLAG ^ ESC_MASK)
-            } else {
-                result.append(byte)
+    /// `data` with the special bytes escaped, between two flags if `flagged`.
+    ///
+    /// Counts first, so the result is one allocation of the right size, and
+    /// writes through raw memory: this runs over every byte sent over TCP.
+    private static func encoded(_ data: Data, flagged: Bool) -> Data {
+        data.withUnsafeBytes { (source: UnsafeRawBufferPointer) -> Data in
+            var special = 0
+            for byte in source where byte == ESC || byte == FLAG { special += 1 }
+
+            var result = Data(count: source.count + special + (flagged ? 2 : 0))
+            result.withUnsafeMutableBytes { (target: UnsafeMutableRawBufferPointer) in
+                var out = 0
+                if flagged {
+                    target[0] = FLAG
+                    target[target.count - 1] = FLAG
+                    out = 1
+                }
+                for byte in source {
+                    if byte == ESC || byte == FLAG {
+                        target[out] = ESC
+                        target[out + 1] = byte ^ ESC_MASK
+                        out += 2
+                    } else {
+                        target[out] = byte
+                        out += 1
+                    }
+                }
             }
+            return result
         }
-
-        return result
     }
 
     /// Wrap data in HDLC frame with flag delimiters.
@@ -71,14 +86,7 @@ public enum HDLC {
     /// - Parameter data: Raw data to frame
     /// - Returns: Complete HDLC frame
     public static func frame(_ data: Data) -> Data {
-        var result = Data()
-        result.reserveCapacity(data.count * 2 + 2)
-
-        result.append(FLAG)
-        result.append(escape(data))
-        result.append(FLAG)
-
-        return result
+        encoded(data, flagged: true)
     }
 
     // MARK: - Decoding
@@ -93,21 +101,27 @@ public enum HDLC {
     /// - Returns: Unescaped original data
     /// - Throws: `HDLCError.truncatedEscape` if data ends mid-escape
     public static func unescape(_ data: Data) throws -> Data {
-        var result = Data()
-        result.reserveCapacity(data.count)
+        try data.withUnsafeBytes { try unescape($0) }
+    }
 
+    private static func unescape(_ source: UnsafeRawBufferPointer) throws -> Data {
+        var result = Data(count: source.count)
+        var written = 0
         var escapeNext = false
-
-        for byte in data {
-            if escapeNext {
-                // XOR with mask to recover original byte
-                result.append(byte ^ ESC_MASK)
-                escapeNext = false
-            } else if byte == ESC {
-                // Next byte is escaped
-                escapeNext = true
-            } else {
-                result.append(byte)
+        result.withUnsafeMutableBytes { (target: UnsafeMutableRawBufferPointer) in
+            for byte in source {
+                if escapeNext {
+                    // XOR with mask to recover original byte
+                    target[written] = byte ^ ESC_MASK
+                    written += 1
+                    escapeNext = false
+                } else if byte == ESC {
+                    // Next byte is escaped
+                    escapeNext = true
+                } else {
+                    target[written] = byte
+                    written += 1
+                }
             }
         }
 
@@ -116,6 +130,7 @@ public enum HDLC {
             throw HDLCError.truncatedEscape
         }
 
+        result.removeLast(source.count - written)
         return result
     }
 
@@ -131,42 +146,33 @@ public enum HDLC {
     public static func extractFrames(from buffer: inout Data) -> [Data] {
         var frames: [Data] = []
 
-        while true {
-            // Find start flag
-            guard let startIdx = buffer.firstIndex(of: FLAG) else {
-                break
+        // Where the last flag read is. Everything before it is done with, but
+        // that flag is not: a closing flag is also the next frame's opening
+        // flag, as in Python (`frame_buffer = frame_buffer[frame_end:]`,
+        // TCPInterface.py:404). Consuming it paired the flags off two by two,
+        // so a stream that began mid-frame, or a sender that puts one flag
+        // between frames, left every later frame read as the gap between two
+        // frames.
+        var consumed: Int?
+
+        buffer.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            guard var opening = bytes.firstIndex(of: FLAG) else { return }
+            while let closing = bytes[(opening + 1)...].firstIndex(of: FLAG) {
+                // Two flags in a row hold nothing. A malformed frame (cut off
+                // in an escape) is skipped.
+                if closing > opening + 1,
+                   let frame = try? unescape(UnsafeRawBufferPointer(rebasing: bytes[(opening + 1)..<closing])) {
+                    frames.append(frame)
+                }
+                opening = closing
+                consumed = closing
             }
-
-            // Find end flag (must be after start)
-            let searchStart = buffer.index(after: startIdx)
-            guard searchStart < buffer.endIndex,
-                  let endIdx = buffer[searchStart...].firstIndex(of: FLAG) else {
-                break
-            }
-
-            // Extract frame content (between flags)
-            let frameContent = buffer[(buffer.index(after: startIdx))..<endIdx]
-
-            // Remove what was read, but not the end flag: a closing flag is
-            // also the next frame's opening flag, as in Python
-            // (`frame_buffer = frame_buffer[frame_end:]`, TCPInterface.py:404).
-            // Consuming it paired the flags off two by two, so a stream that
-            // began mid-frame, or a sender that puts one flag between frames,
-            // left every later frame read as the gap between two frames.
-            buffer.removeSubrange(buffer.startIndex..<endIdx)
-
-            // Skip empty frames (consecutive flags)
-            if frameContent.isEmpty {
-                continue
-            }
-
-            // Unescape and add to results
-            if let unescaped = try? unescape(Data(frameContent)) {
-                frames.append(unescaped)
-            }
-            // Note: Silently skip malformed frames (truncated escape)
         }
 
+        // Once, after the last frame: a removal moves everything behind it.
+        if let consumed {
+            buffer.removeSubrange(buffer.startIndex..<(buffer.startIndex + consumed))
+        }
         return frames
     }
 }

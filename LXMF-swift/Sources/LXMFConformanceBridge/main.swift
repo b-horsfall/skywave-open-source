@@ -858,7 +858,7 @@ func cmdLxmfSetOutboundPropagationNode(_ params: [String: JSONValue]) throws -> 
     return try blockingAsync {
         await router.setOutboundPropagationNode(destHash)
         if let stampCost {
-            await router.setPropagationStampCost(stampCost)
+            await router.setPropagationStampCost(Double(stampCost))
         }
         return ["ok": .bool(true)]
     }

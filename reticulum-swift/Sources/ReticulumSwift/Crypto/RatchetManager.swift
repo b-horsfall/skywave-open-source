@@ -19,6 +19,9 @@
 
 import Foundation
 import CryptoKit
+import OSLog
+
+private let ratchetLogger = Logger(subsystem: "net.reticulum", category: "Ratchets")
 
 /// Errors during ratchet operations
 public enum RatchetError: Error, Sendable, Equatable {
@@ -59,6 +62,11 @@ public actor RatchetManager {
     /// Timestamp of most recent ratchet generation
     private var latestRatchetTime: TimeInterval = 0
 
+    /// The file is there but couldn't be read, as on a phone that hasn't been
+    /// unlocked since it restarted. Every use tries again, and nothing is
+    /// written until it has been read.
+    private var waitingForFile = false
+
     /// File path for persistent storage
     private let storagePath: String
 
@@ -81,40 +89,77 @@ public actor RatchetManager {
 
     /// Load existing ratchets from disk, or generate initial ratchet.
     ///
-    /// Call this once after creating the manager.
+    /// Call this once after creating the manager. A new set is made only when
+    /// there is no file, or when the file's contents are damaged and it has
+    /// been moved aside. A file that can't be read is left alone: this returns
+    /// with no ratchets, and later calls try the file again.
     public func loadOrCreate() throws {
-        if FileManager.default.fileExists(atPath: storagePath) {
-            do {
-                let loaded = try load()
-                self.ratchets = loaded
-                self.latestRatchetTime = Date().timeIntervalSince1970
-            } catch {
-                // Corrupted file — start fresh
-                self.ratchets = []
-            }
+        let data: Data?
+        do {
+            data = try readFile()
+        } catch {
+            waitForFile("could not be read: \(error)")
+            return
         }
 
-        if ratchets.isEmpty {
-            let newKey = RatchetManager.generateRatchet()
-            ratchets.insert(newKey, at: 0)
-            latestRatchetTime = Date().timeIntervalSince1970
-            try persist()
+        if let data {
+            do {
+                ratchets = try decode(data)
+                latestRatchetTime = Date().timeIntervalSince1970
+            } catch {
+                let aside = "\(storagePath).unreadable-\(Int(Date().timeIntervalSince1970))"
+                do {
+                    try FileManager.default.moveItem(atPath: storagePath, toPath: aside)
+                } catch {
+                    waitForFile("is damaged and could not be moved aside: \(error)")
+                    return
+                }
+                ratchetLogger.error("Ratchet file is damaged, moved aside: \(error)")
+                ratchets = []
+            }
         }
+        waitingForFile = false
+
+        if ratchets.isEmpty {
+            ratchets = [RatchetManager.generateRatchet()]
+            do {
+                try persist()
+            } catch {
+                ratchets = []
+                throw error
+            }
+            latestRatchetTime = Date().timeIntervalSince1970
+        }
+    }
+
+    private func waitForFile(_ reason: String) {
+        if !waitingForFile { ratchetLogger.error("Ratchet file \(reason)") }
+        waitingForFile = true
+    }
+
+    private func retryIfWaiting() {
+        if waitingForFile { try? loadOrCreate() }
     }
 
     /// Rotate ratchets if the interval has elapsed.
     ///
     /// Generates a new ratchet keypair, inserts at index 0, trims to
-    /// RATCHET_COUNT, and persists to disk.
+    /// RATCHET_COUNT, and persists to disk. If it can't be persisted the old
+    /// ratchet stays current: peers would encrypt to the new one, and those
+    /// messages could not be opened after a relaunch.
     ///
     /// - Returns: true if a new ratchet was generated
     @discardableResult
     public func rotateIfNeeded() -> Bool {
+        retryIfWaiting()
+        guard !waitingForFile else { return false }
+
         let now = Date().timeIntervalSince1970
         guard now > latestRatchetTime + RatchetManager.RATCHET_INTERVAL else {
             return false
         }
 
+        let previous = ratchets
         let newKey = RatchetManager.generateRatchet()
         ratchets.insert(newKey, at: 0)
 
@@ -123,14 +168,42 @@ public actor RatchetManager {
             ratchets = Array(ratchets.prefix(RatchetManager.RATCHET_COUNT))
         }
 
-        latestRatchetTime = now
-
         do {
             try persist()
         } catch {
-            // Log but don't fail — keys are in memory
+            ratchetLogger.error("Ratchet not rotated: \(error)")
+            ratchets = previous
+            return false
         }
 
+        latestRatchetTime = now
+        return true
+    }
+
+    /// Take in ratchet keys made elsewhere for the same destination. Hail
+    /// patch, for linked devices: every device that holds an identity has to
+    /// hold its ratchets too, or it cannot read mail sent to a key another
+    /// one announced. See `specs/linked-devices.md`.
+    ///
+    /// - Parameters:
+    ///   - keys: 32-byte X25519 private keys, newest first.
+    ///   - asCurrent: whether the first of them becomes the one announced.
+    ///     False files keys not held yet behind the current one.
+    /// - Returns: whether anything changed.
+    @discardableResult
+    public func adopt(_ keys: [Data], asCurrent: Bool) throws -> Bool {
+        let valid = keys.filter { $0.count == 32 }
+        let before = ratchets
+        if asCurrent {
+            ratchets = valid + ratchets.filter { !valid.contains($0) }
+        } else {
+            let missing = valid.filter { !ratchets.contains($0) }
+            ratchets.insert(contentsOf: missing, at: min(1, ratchets.count))
+        }
+        ratchets = Array(ratchets.prefix(RatchetManager.RATCHET_COUNT))
+        guard ratchets != before else { return false }
+        latestRatchetTime = Date().timeIntervalSince1970
+        try persist()
         return true
     }
 
@@ -138,6 +211,7 @@ public actor RatchetManager {
     ///
     /// - Returns: 32-byte X25519 public key, or nil if no ratchets
     public func currentRatchetPublicBytes() -> Data? {
+        retryIfWaiting()
         guard let newestPrivate = ratchets.first else { return nil }
         return try? RatchetManager.publicBytes(from: newestPrivate)
     }
@@ -149,6 +223,7 @@ public actor RatchetManager {
     ///
     /// - Returns: Array of 32-byte X25519 private keys
     public func allRatchetPrivateKeys() -> [Data] {
+        retryIfWaiting()
         return ratchets
     }
 
@@ -228,17 +303,20 @@ public actor RatchetManager {
         }
     }
 
-    /// Load ratchets from disk, verifying the signature.
+    /// The file's bytes, or nil when there is no file. Throws when there is one
+    /// and it can't be read.
+    private func readFile() throws -> Data? {
+        do {
+            return try Data(contentsOf: URL(fileURLWithPath: storagePath))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return nil
+        }
+    }
+
+    /// Unpack ratchets, verifying the signature.
     ///
     /// - Returns: Array of 32-byte private keys
-    private func load() throws -> [Data] {
-        let fileData: Data
-        do {
-            fileData = try Data(contentsOf: URL(fileURLWithPath: storagePath))
-        } catch {
-            throw RatchetError.loadFailed("Read failed: \(error)")
-        }
-
+    private func decode(_ fileData: Data) throws -> [Data] {
         // Unpack outer container
         guard let container = try? unpackMsgPack(fileData),
               case .map(let dict) = container,

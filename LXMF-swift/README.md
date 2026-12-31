@@ -26,7 +26,7 @@ dependencies: [
 ## Acknowledgements
 - This work was partially funded by the [Solarpunk Pioneers Fund](https://solarpunk-pioneers.org)
 - K8 and 405nm for generously donating for an iPhone
-- [Reticulum](https://reticulum.network), [LXMF](https://github.com/markqvist/LXMF) and [LXST](https://github.com/markqvist/LXST) by Mark Qvist
+- [Reticulum](https://reticulum.network) and [LXMF](https://github.com/markqvist/LXMF) by Mark Qvist
 ## License
 
 Copyright (c) 2026 Torlando Tech LLC.

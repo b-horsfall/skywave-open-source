@@ -81,6 +81,10 @@ without multiprocessing.
 
 ### `processOutbound` optimistic queue removal + `handleOutboundResourceFailed` re-enqueue
 
+*The loop itself changed in December 2026: see "Several recipients are tried at
+once". `indicesToRemove` below is now `leaveQueue(_:)`; what leaves the queue,
+and when, is as described here.*
+
 **Site:** `Sources/LXMFSwift/Router/LXMRouter.swift` — `processOutbound`
 (the `indicesToRemove.insert(i)` immediately after `sendOpportunistic`
 / `sendDirect` / `sendPropagated` returns) and
@@ -869,6 +873,78 @@ counts as before. Nothing on the wire changes.
 
 Tests: `StaleRouteTests.testADialThatNeverConnectsIsNotAnAttemptAndTheMessageKeepsWaiting`.
 
+## A send its own connection refused is not an attempt, once the route is gone
+
+Goes with "A route whose interface will not send is dropped" in reticulum-swift's
+file. When a direct, single-packet or mailbox send throws before anything left
+the device, and the transport has dropped the route, the attempt is undone and
+the message waits for the answer to the path request, which ends the wait by
+arriving (`WAITING_FOR_ROUTE`). If the next route is refused too, a direct
+message that may use the mailbox goes there, and the wait doubles for any other.
+
+A refusal that leaves the route standing means the only connection there is
+refused. That still counts, as it did, so the message can still fail. The next
+connection to come up makes it due at once, and clears the hold on its peer.
+
+A mailbox link that never comes up is taken out of the table, and its route is
+expired and asked for again, as "A link that never comes up" does for a peer. It
+still counts as an attempt.
+
+## A dial nobody answered gets one more, over another connection, before the mailbox
+
+**Site:** `LXMRouter.unansweredRoutes`, `hasNewRoute`; `getOrEstablishLink`;
+`ReticulumTransport.linkNeverAnswered`.
+
+**Python reference:** LXMF has no fallback of its own. Sideband's
+`try_propagation_on_fail` uses the mailbox only after every direct try is spent.
+
+**Swift change:** a link that never came up sent the message to the mailbox at
+once, just after its dead route was dropped and another asked for. The answer to
+that request had no use. Seen on a phone (#380): a Multipeer connection that
+read connected and carried nothing, with Bluetooth to the same device up.
+
+Now, when a different interface is connected, the message waits up to
+`PATH_REQUEST_WAIT` (15 s) for a new route and dials it as soon as it arrives.
+A route counts as new when it uses another interface or comes from the peer
+itself, or from an announce the peer made after the one behind the failed route.
+A hub handing back a relayed route over the interface that just failed does not. With no new route by the end of the wait, or none that answers, the
+message goes to the mailbox. Messages queued behind it follow the same wait.
+There is one such retry per peer until a link or a connection comes up, and one
+more for each connection not tried yet that the peer itself has answered over by
+the time a dial fails. A server often answers the request first, with a route
+that is dead too; the answer over Bluetooth came in during that dial, and the
+message went to the mailbox all the same.
+
+This covers a long transfer that left Bluetooth for a faster connection
+(`moveToFasterRoute`) which turned out to be dead. Its old link is closed by
+then, so it finds the way back by asking for a route. A message whose old link
+is still open falls back on that at once.
+
+With nothing else connected a message that may use the mailbox waits up to `NEWER_ROUTE_WAIT` (5 s),
+once, and only a route from a newer announce ends that wait. The mailbox used to
+get it at once. Seen between two devices on a server: one announced to a nearby
+device that relays, that device's longer route reached the server first, and the
+working one came seconds later, when the text was at the mailbox already. The
+server repeating the dead route doesn't count, because it repeats the same
+announce. A newer route that comes in while the dead one is still being dialled
+is no longer dropped with it, and is dialled next.
+
+A message that may not use the mailbox goes back to waiting as in "A link that never comes
+up". A relay also drops the unanswered route, but only when another connection
+is up.
+
+**Cost:** a message to a peer that is off reaches the mailbox up to 15 s later
+when another interface is connected, plus one more link timeout if a hub offers
+a route over that interface. With nothing else connected it is 5 s later, plus
+one more link timeout if the peer announced in that time and still doesn't
+answer.
+
+The app's log names the interface of each link request, direct send, single
+packet and mailbox send, on lines that start `[ROUTE]`. Nothing on the wire
+changes.
+
+Tests: `DeadConnectionTests`, `FasterRouteTests`.
+
 ## An opportunistic message is encrypted to a remembered key and broadcast with no path
 
 **Site:** `LXMRouter+Delivery.swift` `sendOpportunistic`;
@@ -895,3 +971,262 @@ needs a persisted known-identities store, which is not done here. The app sends
 
 Tests: `StaleRouteTests.testAnOpportunisticMessageWithAnExpiredPathIsBroadcast`,
 `testAnOpportunisticMessageToAnUnknownRecipientStillThrows`.
+
+## A message is confirmed after it is saved, not before
+
+**Site:** `LXMRouter+Destinations.swift` `deliveryPacket` and
+`LXMFResourceHandler.resourceAssembled`; `LXMRouter.swift` `receiveDelivery`;
+`LXMRouter+Sync.swift` `ingestPropagatedMessage`.
+
+**Python reference:** `LXMRouter.delivery_packet` calls `packet.prove()` first
+and then `lxmf_delivery`; a resource is proven in `Resource.assemble` before
+`delivery_resource_concluded` runs; `lxmf_delivery` records the hash in
+`locally_delivered_transient_ids` and hands the message to the application,
+which does its own storing.
+
+**Swift change:** this router does the storing, so it knows when that fails (a
+full phone, for example). The message is saved first. If it was not saved, no
+proof is sent, its hash and transient ID are not remembered, and a mailbox is
+not told it arrived, so the sender tries again and the mailbox keeps its copy.
+The app is told through `router(_:didFailToSave:error:)`. A copy that arrives
+while the first is still being written waits for that answer.
+
+A message that is refused for good (malformed, badly signed, a duplicate, or
+one the database refuses for its own values, `LXMFDatabase.isRefusal`) is
+confirmed and cleared from the mailbox as before, except from somebody blocked
+or without the stamp asked for: see "Nobody blocked is told their message
+arrived".
+
+Nothing on the wire changes except when the proof leaves, which is after one
+database write. A single packet used to be proven twice, once here and once by
+the transport; `setOwnerSendsProofs(for:)` leaves the one here. A failed
+resource is left unproven rather than rejected, because a Python sender takes a
+reject as final (`LXMessage.__resource_concluded`).
+
+Tests: `SaveFailureTests`.
+
+## Several recipients are tried at once
+
+**Site:** `LXMRouter.swift` `processOutbound`, `work(through:to:mailbox:)`,
+`tryDelivery(of:linkFailed:)`, `scheduleNextPass`.
+
+**Python reference:** `LXMRouter.process_outbound` walks `pending_outbound` once
+per job tick and never waits on a link: it starts one, moves on, and looks at
+its status on a later tick.
+
+**Swift change:** this port waits for the link inside the send, so one recipient
+who did not answer held everybody behind them for a whole link budget. The queue
+is now split by recipient and up to `MAX_PARALLEL_PEERS` (4) are worked on side
+by side. Within one recipient, messages still go in order and one at a time.
+Sends to the mailbox share one link, so those go one at a time whoever they are
+for. A pass can start while another runs; it leaves alone anybody already being
+worked on.
+
+Tests: `DependableDeliveryTests`.
+
+## One unreadable row does not hide the rest of the queue
+
+**Site:** `LXMFDatabase.swift` `readableMessages(inState:order:and:_:)`.
+
+**Python reference:** none, Python keeps its outgoing queue in memory only.
+
+**Swift change:** the saved queue is decoded a row at a time. A row that does
+not decode is logged and left where it is, and the others load.
+
+## A send with no receipt goes back in the queue at launch
+
+**Site:** `LXMRouter.init`; `LXMFDatabase.swift` migration `v11_awaiting_proof`,
+`markAwaitingProof`, `loadUnprovenOutbound`; `LXMRouter+Delivery.swift`
+`sendOpportunistic`.
+
+**Python reference:** `LXMessage` keeps its receipt callback and the retry in
+memory, and loses both on exit.
+
+**Swift change:** iOS ends the process whenever it likes, so a message that was
+sent and not yet proven stayed Sent with nobody left to retry it. The row now
+says whether a receipt is owed. At launch those from the last
+`MAX_OUTBOUND_AGE` are queued again with at least one attempt left. The hash is
+the same, so a recipient who already has it drops the copy and proves it again.
+Rows written before the column existed, and rows copied from another device, are
+not owed one and are left alone.
+
+A single-packet send now also retries when no proof comes, as a send over a link
+already did. Python does this too: the message stays in `pending_outbound` after it
+is sent, and `process_outbound` sends it again when `next_delivery_attempt` comes.
+
+## A delivered message stays delivered
+
+**Site:** `LXMFDatabase.updateMessageState`, `saveMessage`, `markInMailbox`;
+`LXMRouter.resend`.
+
+**Python reference:** none for the stored state. `LXMessage.state` lives in
+memory, and `__mark_delivered` is the last thing to set it.
+
+**Swift change:** a proof can arrive before the router has written the state that
+goes with the send, or after a retry has been left in a mailbox. That later write
+turned the row back to Sent. No write now moves a sent message's row out of
+Delivered, and a delivered message is not sent again.
+
+## A retry to a mailbox sends the same copy
+
+**Site:** `LXMRouter+Propagation.swift` `stampedForMailbox`.
+
+**Python reference:** `LXMessage.pack` keeps `__pn_encrypted_data` and
+`propagation_stamp`, so every retry carries the same encrypted copy.
+
+**Swift change:** the port encrypted and stamped again on each try. That repeated
+the work and gave the mailbox a new transient ID each time, so it could keep two
+copies. The newest 16 (up to 1 MB each) are now kept in memory until sent, so
+this matches Python.
+
+## Nobody blocked is told their message arrived
+
+**Site:** `LXMRouter.swift` `setBlockedSources`, `confirms(_:of:)`;
+`LXMRouter+Destinations.swift`.
+
+**Python reference:** `delivery_packet` proves first; `lxmf_delivery` then drops
+a message from `ignored_list` or without the required stamp.
+
+**Swift change:** the proof goes out after the message has been read, so the
+router can tell who it is from. A message from a blocked sender is still saved
+(the app hides it) and is not proven. Neither is one dropped for want of a stamp.
+Both are still cleared from a mailbox, which would otherwise offer them on every
+sync.
+
+**What the sender sees:** no Delivered. Their app tries again and then gives up
+or uses a mailbox, as it would for a phone that is off. A large transfer may be
+sent again a few times.
+
+Tests: `SaveFailureTests`.
+
+## A message the app turns away is not confirmed either
+
+**Site:** `LXMRouter.swift` `setTurnsAway`, `outcome(_:for:)`.
+
+**Python reference:** none. `delivery_packet` proves first.
+
+**Swift change:** the app can say of a good message that it will not show it.
+Hail does for a group message from somebody taken out of the group. It is saved
+and handed on as before, and not proven, with the same result for its sender as
+for a blocked one above. A repeat of it is not proven later either, because the
+app gets each message only once. Copies from a mailbox are still cleared.
+
+Tests: `SaveFailureTests`.
+
+## A received message is filed no later than it arrived
+
+**Site:** `LXMessage.receivedDate(claimed:at:)`; `LXMFDatabase.saveMessage`,
+migration `v12_received_dates_not_in_future`; `MessageRecord.toLXMessage`.
+
+**Python reference:** `LXMessage.timestamp` is whatever the sender packed.
+
+**Swift change:** a message dated ahead of its arrival stayed at the top of the
+list until that date. The date filed is now the earlier of the two. The packed
+bytes keep the sender's own date, so the hash and signature still check. The
+migration corrects rows already saved.
+
+## A router can collect from a node it does not send through
+
+**Site:** `LXMRouter+Sync.swift` `collectMail(from:)`.
+
+**Python reference:** `LXMRouter.request_messages_from_propagation_node`
+(LXMRouter.py) only ever asks `outbound_propagation_node`.
+
+**Swift change:** `collectMail(from:)` runs the same sync against another node
+and keeps the delegate quiet about it. `outboundPropagationNode` and its stamp
+cost don't change. Hail uses it for its own mailbox when someone has chosen a
+different one (#358). Each request on the wire is the same as before.
+
+Tests: `CollectMailTests`.
+
+## A delivery moves to a faster connection
+
+Python keeps a delivery link for as long as it is up. Its peers sit still; two
+phones pass between Bluetooth and Wi-Fi all day, and a link cannot change
+interface. When the app has ranked its interfaces and the peer is now reached
+over a better one than the link's:
+
+- The next message sets up a new link there (`getOrEstablishLink`). If that does
+  not answer, the route is dropped and the old link, still up, is used.
+- A transfer with over 20 s to go is ended and sent again there
+  (`moveToFasterRoute`). It starts over, at most once per message, and is not
+  counted as a delivery attempt.
+
+The receiver sees a link close mid-transfer and a new one, which any LXMF
+handles. Tests: `FasterRouteTests`.
+
+## The conversation preview names what a message carries
+
+**Site:** `LXMessage+Preview.swift`, used by `LXMFDatabase` and
+`MessageRecord.preview`.
+
+**Python reference:** none; LXMF has no conversation list.
+
+**Swift change:** a message with no text is previewed as "Photo", "Video",
+"Voice Message" or its file name. It used to leave the previous message's text
+beside the new time. A file name's gaps become one space and a long name is cut
+in the middle, so its type shows (not yet in `lxmf-swift-inode.patch`). Nothing
+on the wire changes.
+
+Tests: `LXMFDatabaseTests.testAMessageWithNoTextIsPreviewedByWhatItCarries`.
+
+## An offer nobody answers is not an attempt
+
+**Site:** `LXMRouter.swift` `handleOutboundResourceFailed(unanswered:)`,
+`offerWaits`; `LXMFDatabase.updateDeliveryAttempts`. The transfer layer reports
+it as `Resource.offerWentUnanswered` (reticulum-swift).
+
+**Python reference:** `LXMessage.__resource_concluded` (LXMF/LXMessage.py)
+requeues any failure but a refusal, and `process_outbound` counts each try.
+
+**Swift change:** when the link comes up and the recipient neither asks for a
+part nor refuses, the try is not counted. The wait before the next offer doubles
+from 15 seconds to 5 minutes. A new connection ends the wait, and the age limit
+ends the message. After the second silence a message that fits the mailbox goes
+there, if the router's rule allows it. A refusal still ends the message at once,
+and a transfer that started and then failed still counts. Propagation uploads
+are unchanged.
+
+**Why:** Hail stays quiet about a direct message it has no room for yet, such as
+one over 50 MB with the app in the background, because a refusal is final. The
+sender spent its eight tries on that silence in about 3.5 minutes. Nothing new
+goes on the wire.
+
+Tests: `UnansweredOfferTests`, `ResourceSweepTests`.
+
+## A message handed to a mailbox nobody can reach rests before it goes direct again
+
+**Site:** `LXMRouter.swift` `directRests`, `mayGoDirect`,
+`handToPropagation(of:afterFailure:)`.
+
+**Python reference:** none. `process_outbound` never changes a message's method;
+Sideband's `try_propagation_on_fail` changes it once, one way.
+
+**Swift change:** a failed direct message goes to the mailbox, and one whose
+mailbox has no path goes direct when its recipient has one. Both at once made a
+loop: a recipient who announces but can't be linked to always has a path. After
+each failed direct try the message now waits as mailbox mail, 15 seconds the
+first time and twice as long each time after, up to 10 minutes, before it may go
+direct again. A path to the mailbox ends the wait at once and it goes there. A
+new connection allows one direct try and does not start the doubling over.
+Anything delivered to the recipient does. A message that was never tried direct
+does not wait.
+
+**Why:** an iPad retried one message every 15 seconds for close to three hours
+(#387). Each hand-over also starts the attempts over, so only the age limit
+ended it. Nothing on the wire changes. Not yet in `lxmf-swift-inode.patch`.
+
+Tests: `MailboxBounceTests`.
+
+## A reaction is not an unread message
+
+**Site:** `LXMFDatabase.updateConversationForMessage`, `LXMessage.isReaction`.
+
+**Python reference:** none; LXMF has no conversation list. `FIELD_REACTION` is
+LXMF.py's 0x40.
+
+**Swift change:** a message with no words and `FIELD_REACTION` is saved without
+changing its conversation's time, preview or unread count, as a group leg is.
+Nothing on the wire changes.
+
+Tests: `LXMFDatabaseTests.testAReactionIsNotUnreadAndDoesNotMoveTheChat`.

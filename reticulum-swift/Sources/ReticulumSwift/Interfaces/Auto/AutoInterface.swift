@@ -84,8 +84,8 @@ public actor AutoInterface: @preconcurrency NetworkInterface {
     /// reflects whether any peer is currently reachable.
     private var running: Bool = false
 
-    /// Hardware MTU — matches Python AutoInterface.HW_MTU
-    public var hwMtu: Int { 1196 }
+    /// See `AutoInterfaceConstants.hwMTU`.
+    public var hwMtu: Int { AutoInterfaceConstants.hwMTU }
 
     // MARK: - Configuration
 
@@ -156,6 +156,8 @@ public actor AutoInterface: @preconcurrency NetworkInterface {
     /// peer/announce jobs that would otherwise leak past the new
     /// tunnel-mode entry.
     private var pendingReconnectTask: Task<Void, Never>?
+    /// Sockets were lost again while `pendingReconnectTask` was opening new ones.
+    private var lostSocketsAgain = false
 
     // MARK: - Background Tasks
 
@@ -317,7 +319,15 @@ public actor AutoInterface: @preconcurrency NetworkInterface {
 
     public func disconnect() async {
         logger.info("AutoInterface[\(self.id, privacy: .public)] disconnecting")
+        pendingReconnectTask?.cancel()
+        pendingReconnectTask = nil
+        await tearDown()
+        running = false
+        recomputeState()
+    }
 
+    /// Stop every loop, drop every peer and close every socket.
+    private func tearDown() async {
         // Cancel all background tasks
         announceTask?.cancel()
         peerJobsTask?.cancel()
@@ -346,9 +356,39 @@ public actor AutoInterface: @preconcurrency NetworkInterface {
         dataSockets.removeAll()
         adoptedInterfaces.removeAll()
         ownAddresses.removeAll()
+    }
 
-        running = false
-        recomputeState()
+    /// Open new sockets after the system took the old ones.
+    ///
+    /// iOS and tvOS may do that to a suspended app. Every send then fails with
+    /// `EPIPE` for good, so without this the interface looks open and hears
+    /// nobody until the app is started again.
+    private func reopen() {
+        guard pendingReconnectTask == nil else {
+            // Suspended again while the new sockets were warming up. The loop
+            // that noticed has ended, so the pending task has to go round again.
+            lostSocketsAgain = true
+            return
+        }
+        logger.info("AutoInterface[\(self.id, privacy: .public)] lost its sockets, opening new ones")
+        pendingReconnectTask = Task { [weak self] in
+            await self?.openNewSockets()
+        }
+    }
+
+    private func openNewSockets() async {
+        repeat {
+            lostSocketsAgain = false
+            await tearDown()
+            // Still searching, not shut down: `.connecting`.
+            recomputeState()
+            guard !Task.isCancelled else { return }
+            try? await connect()
+            guard !Task.isCancelled else { return }
+            // The network can be a moment behind the app.
+            if adoptedInterfaces.isEmpty { try? await Task.sleep(for: .seconds(5)) }
+        } while (adoptedInterfaces.isEmpty || lostSocketsAgain) && !Task.isCancelled
+        if !Task.isCancelled { pendingReconnectTask = nil }
     }
 
     // MARK: - Send (no-op on parent)
@@ -463,7 +503,12 @@ public actor AutoInterface: @preconcurrency NetworkInterface {
         pendingReconnectTask?.cancel()
         pendingReconnectTask = Task { [weak self] in
             try? await self?.connect()
+            await self?.finishedReconnecting()
         }
+    }
+
+    private func finishedReconnecting() {
+        if !Task.isCancelled { pendingReconnectTask = nil }
     }
 
     // MARK: - Socket Setup
@@ -472,24 +517,25 @@ public actor AutoInterface: @preconcurrency NetworkInterface {
     private func setupInterface(_ ifInfo: NetworkInterfaceInfo) throws {
         // 1. Multicast discovery socket
         let mcastFd = try UDPSocketHelper.createIPv6Socket()
+        multicastSockets[ifInfo.name] = mcastFd
         try UDPSocketHelper.setMulticastInterface(mcastFd, interfaceIndex: ifInfo.index)
         try UDPSocketHelper.setMulticastLoopback(mcastFd, enabled: true)
         try UDPSocketHelper.joinMulticastGroup(mcastFd, group: multicastAddress, interfaceIndex: ifInfo.index)
         try UDPSocketHelper.bindAny(mcastFd, port: discoveryPort)
         try UDPSocketHelper.setNonBlocking(mcastFd)
-        multicastSockets[ifInfo.name] = mcastFd
 
         // 2. Unicast discovery socket
         let ucastFd = try UDPSocketHelper.createIPv6Socket()
+        unicastSockets[ifInfo.name] = ucastFd
         try UDPSocketHelper.bind(ucastFd, address: ifInfo.linkLocalAddress, port: unicastDiscoveryPort, interfaceIndex: ifInfo.index)
         try UDPSocketHelper.setNonBlocking(ucastFd)
-        unicastSockets[ifInfo.name] = ucastFd
 
         // 3. Data socket
         let dataFd = try UDPSocketHelper.createIPv6Socket()
+        dataSockets[ifInfo.name] = dataFd
         try UDPSocketHelper.bind(dataFd, address: ifInfo.linkLocalAddress, port: dataPort, interfaceIndex: ifInfo.index)
         try UDPSocketHelper.setNonBlocking(dataFd)
-        dataSockets[ifInfo.name] = dataFd
+        UDPSocketHelper.setReceiveBuffer(dataFd, bytes: AutoInterfaceConstants.dataReceiveBuffer)
     }
 
     // MARK: - Announce Loop
@@ -542,6 +588,8 @@ public actor AutoInterface: @preconcurrency NetworkInterface {
                 // Reset on success
                 sendFailureCounts[ifname] = 0
                 mutedUntil.removeValue(forKey: ifname)
+            } catch SocketError.sendFailed(let code) where code == EPIPE || code == EBADF {
+                return reopen()
             } catch {
                 let count = (sendFailureCounts[ifname] ?? 0) + 1
                 sendFailureCounts[ifname] = count
@@ -597,27 +645,31 @@ public actor AutoInterface: @preconcurrency NetworkInterface {
     private func receiveLoop(socket fd: Int32, ifname: String, isDiscovery: Bool) async {
         while !Task.isCancelled {
             // Run blocking poll+recv on a dedicated queue, not the actor
-            let result: (Data, String)? = await withCheckedContinuation { continuation in
+            let received: [(Data, String)] = await withCheckedContinuation { continuation in
                 socketQueue.async {
                     var pollFd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
                     let pollResult = poll(&pollFd, 1, 500) // 500ms timeout
 
                     guard pollResult > 0 else {
-                        continuation.resume(returning: nil)
+                        continuation.resume(returning: [])
                         return
                     }
 
-                    do {
-                        let (data, sourceAddr, _) = try UDPSocketHelper.receiveFrom(fd)
-                        continuation.resume(returning: (data, sourceAddr))
-                    } catch {
-                        continuation.resume(returning: nil)
+                    // Everything that is waiting, up to a limit, so that a
+                    // burst costs one hop between threads and not one each.
+                    // The socket doesn't block: the read past the last one
+                    // throws.
+                    var received: [(Data, String)] = []
+                    while received.count < 64,
+                          let (data, sourceAddr, _) = try? UDPSocketHelper.receiveFrom(fd) {
+                        received.append((data, sourceAddr))
                     }
+                    continuation.resume(returning: received)
                 }
             }
 
             // Process on the actor
-            if let (data, sourceAddr) = result {
+            for (data, sourceAddr) in received {
                 if isDiscovery {
                     handleDiscoveryPacket(data: data, sourceAddress: sourceAddr, ifname: ifname)
                 } else {

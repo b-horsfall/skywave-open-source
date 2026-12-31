@@ -43,6 +43,8 @@ public struct LXMessage {
     /// `isGroupMessage`.
     public static let FIELD_GROUP: UInt8 = 0x0B
     public static let FIELD_APP_DATA: UInt8 = 0x10  // Field 16: app extensions (replies, reactions)
+    /// `FIELD_REACTION` (LXMF.py): the message reacted to, and the emoji.
+    public static let FIELD_REACTION: UInt8 = 0x40
     public static let FIELD_COLUMBA_META: UInt8 = 0x70
 
     // MARK: - Properties
@@ -58,6 +60,13 @@ public struct LXMessage {
 
     /// Message timestamp (Unix time as Double)
     public var timestamp: Double
+
+    /// The date to file a received message under: the sender's, unless that is
+    /// later than its arrival or no date at all, and then its arrival.
+    static func receivedDate(claimed: Double, at arrival: Date) -> Double {
+        let arrival = arrival.timeIntervalSince1970
+        return claimed.isFinite && claimed > 0 ? min(claimed, arrival) : arrival
+    }
 
     /// Message title (can be empty, stored as bytes for encoding)
     public var title: Data
@@ -125,6 +134,13 @@ public struct LXMessage {
     /// `max_delivery_attempts` (LXMessage.py:183). Memory-only.
     public var maxDeliveryAttempts: Int?
 
+    /// Hand a direct message to the propagation node once direct delivery has
+    /// no route or has spent its budget, instead of waiting it out or failing.
+    /// Sideband's `try_propagation_on_fail`. Memory-only.
+    // ponytail: not persisted, so a message reloaded after a restart waits
+    // direct again; persist it if hand-offs are seen to be lost that way.
+    public var tryPropagationOnFail: Bool = false
+
     /// Delivery progress (0.0 to 1.0)
     public var progress: Double = 0.0
 
@@ -141,6 +157,32 @@ public struct LXMessage {
 
     /// Human-readable name of the interface that received this message
     public var receivingInterface: String?
+
+    // MARK: Route (Skywave patch, local only)
+    //
+    // What this device saw of the route, recorded where it happened and never
+    // sent anywhere. None of it is in the packed message, so nothing about the
+    // wire format, and nothing another LXMF client sees, changes.
+
+    /// Hops as Reticulum counts them, 1 meaning straight from a neighbour.
+    ///
+    /// Inbound: the packet's own header count at delivery, plus one, which is
+    /// the convention the path table uses. Outbound: the path table's count
+    /// at the moment the message left. Nil when it was not recorded, which
+    /// includes everything picked up from a mailbox, whose count runs to the
+    /// mailbox rather than to the sender.
+    public var hops: Int?
+
+    /// Outbound only: the interface the path ran over when the message left.
+    public var sentInterface: String?
+
+    /// Outbound only: the transport node the path went through when the
+    /// message left, when there was one.
+    public var sentRelay: Data?
+
+    /// The propagation node that held this message: the one it was handed to
+    /// (outbound), or the one it was collected from (inbound).
+    public var mailboxNode: Data?
 
     // MARK: - Initialization
 
@@ -241,6 +283,22 @@ public struct LXMessage {
                             nestedMap[nestedKey] = .int(Int64(intVal))
                         } else if let strVal = v as? String {
                             nestedMap[nestedKey] = .string(strVal)
+                        }
+                    }
+                    fieldsMap[keyValue] = .map(nestedMap)
+                } else if let intKeyed = Self.integerKeyedEntries(value) {
+                    // An integer-keyed map, which is what LXMF's own structured
+                    // fields use: FIELD_REACTION is {REACTION_TO: hash bytes,
+                    // REACTION_CONTENT: UTF-8 bytes} (LXMF.py, 0x40), and
+                    // FIELD_COMMENT and FIELD_CONTINUATION are the same shape.
+                    // Before this branch such a map matched nothing above and
+                    // was dropped without a word, so a reaction left as an
+                    // empty message. Values go through the array converter, so
+                    // Data stays binary.
+                    var nestedMap: LXMFMessagePackMap = [:]
+                    for (k, v) in intKeyed {
+                        if let packedValue = Self.convertArrayToMsgpack([v]).first {
+                            nestedMap[.uint(k)] = packedValue
                         }
                     }
                     fieldsMap[keyValue] = .map(nestedMap)
@@ -417,7 +475,10 @@ public struct LXMessage {
                 // Extract field key — handle both .uint and .int keys
                 let keyByte: UInt8
                 switch key {
-                case .uint(let keyInt):
+                // Range-checked like the `.int` case below: this runs before
+                // the signature is checked, so an unchecked `UInt8(300)` let
+                // any sender crash the app with one message.
+                case .uint(let keyInt) where keyInt <= 255:
                     keyByte = UInt8(keyInt)
                 case .int(let keyInt) where keyInt >= 0 && keyInt <= 255:
                     keyByte = UInt8(keyInt)
@@ -433,7 +494,7 @@ public struct LXMessage {
                 case .int(let int):
                     extractedFields[keyByte] = int
                 case .uint(let uint):
-                    extractedFields[keyByte] = Int64(uint)
+                    extractedFields[keyByte] = Int64(clamping: uint)  // never traps: this runs before the signature check
                 case .double(let dbl):
                     extractedFields[keyByte] = dbl
                 case .bool(let b):
@@ -443,6 +504,16 @@ public struct LXMessage {
                     // Handles flat arrays (Field 4 icon appearance) and nested arrays
                     // (Field 5 file attachments: [[filename, data], ...])
                     extractedFields[keyByte] = Self.convertMsgpackArrayToSwift(arr)
+                case .map(let nestedMap) where !nestedMap.isEmpty && nestedMap.keys.allSatisfy({ key in
+                    if case .string = key { return false } else { return true }
+                }):
+                    // An integer-keyed map (FIELD_REACTION and its kin): kept
+                    // with Int keys and every value type, binary included. The
+                    // string-keyed branch below drops both, which is how a
+                    // reaction from Columba used to arrive as an empty dict.
+                    if let converted = Self.convertMsgpackArrayToSwift([value]).first {
+                        extractedFields[keyByte] = converted
+                    }
                 case .map(let nestedMap):
                     // Convert nested map to [String: Any]
                     var nestedDict: [String: Any] = [:]
@@ -596,6 +667,32 @@ public struct LXMessage {
     // MARK: - Array Conversion Helpers
 
     /// Convert a Swift `[Any]` array to MessagePack values, handling nested arrays recursively.
+    /// The entries of a map keyed by non-negative integers, in key order, or
+    /// nil for anything else. Accepts the key types Swift code writes these
+    /// with (`UInt8`, as `LXMFField` constants are, and `Int`) and a map that
+    /// has already been through `AnyHashable`. Sorted so the packed bytes, and
+    /// so the message hash, do not depend on dictionary order.
+    public static func integerKeyedEntries(_ value: Any) -> [(UInt64, Any)]? {
+        var entries: [(UInt64, Any)] = []
+        if let typed = value as? [UInt8: Any] {
+            entries = typed.map { (UInt64($0.key), $0.value) }
+        } else if let typed = value as? [Int: Any] {
+            for (key, entry) in typed {
+                guard key >= 0 else { return nil }
+                entries.append((UInt64(key), entry))
+            }
+        } else if let loose = value as? [AnyHashable: Any], !loose.isEmpty {
+            for (key, entry) in loose {
+                if let small = key.base as? UInt8 { entries.append((UInt64(small), entry)) }
+                else if let number = key.base as? Int, number >= 0 { entries.append((UInt64(number), entry)) }
+                else { return nil }
+            }
+        } else {
+            return nil
+        }
+        return entries.sorted { $0.0 < $1.0 }
+    }
+
     private static func convertArrayToMsgpack(_ array: [Any]) -> [LXMFMessagePackValue] {
         var result: [LXMFMessagePackValue] = []
         for item in array {
@@ -617,6 +714,7 @@ public struct LXMessage {
                     let packedKey: LXMFMessagePackValue
                     if let name = key.base as? String { packedKey = .string(name) }
                     else if let number = key.base as? Int, number >= 0 { packedKey = .uint(UInt64(number)) }
+                    else if let small = key.base as? UInt8 { packedKey = .uint(UInt64(small)) }
                     else { continue }
                     if let only = convertArrayToMsgpack([value]).first { packed[packedKey] = only }
                 }

@@ -329,7 +329,6 @@ public enum ResourceCompression {
     /// - Parameter data: Data to check
     /// - Returns: true if data starts with BZ2 magic bytes
     public static func isBZ2Compressed(_ data: Data) -> Bool {
-        guard data.count >= 3 else { return false }
-        return data[0] == 0x42 && data[1] == 0x5A && data[2] == 0x68
+        data.starts(with: [0x42, 0x5A, 0x68])
     }
 }

@@ -55,6 +55,20 @@ public class KISSFramedTransport: Transport {
     /// Buffer for accumulating incoming data until complete frames.
     private var receiveBuffer = Data()
 
+    /// The most an unfinished frame may hold before it is thrown away.
+    ///
+    /// Escaped bytes, so a frame of nothing but escapes still fits at 4 KB. The
+    /// largest packet these radios carry is 508 bytes, and the largest thing an
+    /// RNode sends about itself is a 1 KB display read.
+    static let maxBufferedBytes = 8192
+
+    /// Bytes held while waiting for a frame to finish. For tests.
+    var bufferedByteCount: Int {
+        bufferLock.lock()
+        defer { bufferLock.unlock() }
+        return receiveBuffer.count
+    }
+
     /// Lock for thread-safe buffer access.
     private let bufferLock = NSLock()
 
@@ -193,6 +207,14 @@ public class KISSFramedTransport: Transport {
 
         // Extract all complete frames from buffer
         let frames = extractKISSFrames(from: &receiveBuffer)
+
+        // What is left is at most one unfinished frame. Past the limit it isn't
+        // one, so it goes. The rest of it is dropped as it arrives, because
+        // nothing before a FEND can be part of a frame, and the FEND that ends
+        // it is where the next frame may start.
+        if receiveBuffer.count > Self.maxBufferedBytes {
+            receiveBuffer = Data()
+        }
         bufferLock.unlock()
 
         // Deliver each frame to appropriate callback
@@ -222,6 +244,8 @@ public class KISSFramedTransport: Transport {
         while true {
             // Find start FEND
             guard let startIdx = buffer.firstIndex(of: KISS.FEND) else {
+                // Nothing here can become part of a frame.
+                buffer.removeAll()
                 break
             }
 
@@ -235,8 +259,11 @@ public class KISSFramedTransport: Transport {
             // Extract frame content (between FENDs)
             let frameContent = buffer[(buffer.index(after: startIdx))..<endIdx]
 
-            // Remove processed data including end FEND
-            buffer.removeSubrange(buffer.startIndex...endIdx)
+            // Remove what was processed, but not the end FEND: it may also be
+            // the start of the next frame. Consuming it meant one stray FEND put
+            // every later frame out of step, each read as the empty gap between
+            // two others. Same rule as `HDLC.extractFrames`.
+            buffer.removeSubrange(buffer.startIndex..<endIdx)
 
             // Skip empty frames (consecutive FENDs)
             if frameContent.isEmpty {

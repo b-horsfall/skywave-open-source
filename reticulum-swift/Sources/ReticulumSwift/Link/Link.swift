@@ -21,17 +21,19 @@ import os.log
 private let linkLogger = Logger(subsystem: "com.columba.app", category: "Link")
 
 /// File-based debug logger for resource diagnostics
-private func resourceDebugLog(_ message: String) {
+private func resourceDebugLog(_ message: @autoclosure () -> String) {
+    #if DEBUG
     let timestamp = ISO8601DateFormatter().string(from: Date())
-    let line = "[\(timestamp)] \(message)\n"
+    let line = "[\(timestamp)] \(message())\n"
     let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("columba_resource_debug.log")
     if let handle = try? FileHandle(forWritingTo: url) {
-        handle.seekToEndOfFile()
-        handle.write(Data(line.utf8))
-        handle.closeFile()
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: Data(line.utf8))
+        try? handle.close()
     } else {
         try? Data(line.utf8).write(to: url)
     }
+    #endif
 }
 
 // MARK: - Link
@@ -167,6 +169,9 @@ public actor Link {
     /// State observation stream continuation
     private var stateContinuation: AsyncStream<LinkState>.Continuation?
 
+    /// True from this side becoming active until its LRRTT has gone out.
+    private var isSendingLRRTT = false
+
     // MARK: - Cryptography
 
     /// Peer's ephemeral encryption public key (after PROOF received)
@@ -225,6 +230,11 @@ public actor Link {
     /// Interface ID this link is attached to (H2: validates DATA delivery source)
     public private(set) var attachedInterfaceId: String?
 
+    /// The interface the link request went out on. Known before the proof is,
+    /// which is what says `attachedInterfaceId`. Hail patch: see
+    /// `ReticulumTransport.closeLinks(pinnedTo:)`.
+    public private(set) var requestInterfaceId: String?
+
     // MARK: - Tasks
 
     /// Task for periodic keep-alive sending
@@ -232,6 +242,16 @@ public actor Link {
 
     /// Task for monitoring link liveness
     private var watchdogTask: Task<Void, Never>?
+
+    /// Closes the link if the handshake is never finished.
+    private var establishmentTask: Task<Void, Never>?
+
+    /// Set when a good proof is in and the link is about to become active, so a
+    /// second copy isn't processed beside it.
+    private var proofAccepted = false
+
+    /// When a link still being set up will be closed. Nil once it is up.
+    private(set) var establishmentDeadline: Date?
 
     /// Callback for sending packets (set by transport integration)
     var sendCallback: ((Data) async throws -> Void)?
@@ -276,11 +296,48 @@ public actor Link {
         /// The metadata prefix of a transfer that carries one. Every segment
         /// is built with it, so each knows where its own bytes begin.
         var metadataPrefix = Data()
+        /// RNS 1.6 `app_flag`, mirrored on every segment (Resource.py:796).
+        var appFlag = false
     }
 
     /// In-flight split transfers, keyed by the hash of the segment currently
     /// awaiting proof. Re-keyed as the chain advances.
     private var outboundSegmentChains: [Data: OutboundSegmentChain] = [:]
+
+    /// The segment after one that is still being sent, made ready ahead of time.
+    ///
+    /// Waiting for a segment's proof before even advertising the next leaves
+    /// the line idle for two round trips per megabyte. So the next segment is
+    /// built while this one is being sent. On a fast link it is advertised at
+    /// once and sent alongside; on a slow one, after this one's last part. All
+    /// but its own last part, which waits for this one's proof: a Python
+    /// receiver appends each finished segment to a file, so segments must
+    /// finish in order.
+    private struct UpcomingSegment {
+        let task: Task<Resource?, Never>
+        var advertisedHash: Data?
+    }
+
+    /// Upcoming segments, keyed by the hash of the segment before them.
+    private var upcomingSegments: [Data: UpcomingSegment] = [:]
+
+    /// Segments advertised before the one ahead of them was proven, and
+    /// whether their last part has been asked for. It goes out once that proof
+    /// arrives.
+    private var heldLastParts: [Data: Bool] = [:]
+
+    /// Segments whose receiver has shown the link is fast, so that the segment
+    /// after them needn't wait for their last part.
+    private var segmentsOnFastLink: Set<Data> = []
+
+    /// The inbound resource that the last part belonged to.
+    private var lastPartResource: Data?
+
+    /// What the last inbound transfer learned about this link, for the next.
+    private var learnedWindow: ResourceWindow.Learned?
+
+    /// Checks transfer deadlines while any transfer is running.
+    private var resourceSweepTask: Task<Void, Never>?
 
     /// Partially reassembled inbound split transfer.
     ///
@@ -294,6 +351,10 @@ public actor Link {
         let totalSegments: Int
         /// The first segment's metadata, carried to the last.
         var metadata: Data? = nil
+        /// `d` from the first segment's advertisement: the most this may hold.
+        var advertisedSize: Int = .max
+        /// When the last segment was added.
+        var updatedAt = Date()
 
         enum Step: Equatable { case append, repeatOfHeld, outOfOrder }
 
@@ -325,6 +386,24 @@ public actor Link {
     /// Inbound split transfers under reassembly, keyed by `original_hash`.
     private var inboundSegmentAssemblies: [Data: InboundSegmentAssembly] = [:]
 
+    /// How long a split transfer is kept with no next segment. A sender offers
+    /// the next one as soon as the last is proven, so this is far past any gap
+    /// between them, even over a slow radio.
+    static let inboundAssemblyTimeout: TimeInterval = 600
+
+    /// The limit on what this link may be sent, shared with other links. Nil
+    /// for a link that has none.
+    private var inboundBudget: InboundTransferBudget?
+
+    /// This link's entry in the budget.
+    private nonisolated let inboundBudgetID = UUID()
+
+    /// Room taken by each inbound resource, by resource hash.
+    private var inboundSegmentBytes: [Data: Int] = [:]
+
+    /// Finished transfers the application is still being handed.
+    private var deliveringBytes = 0
+
     // MARK: - Identity
 
     // MARK: - Close Callback
@@ -344,7 +423,7 @@ public actor Link {
 
     /// Generic per-link packet callback matching Python's link.set_packet_callback().
     /// Called for context 0x00 (DATA) packets before LXMF routing.
-    /// LXST and other protocols use this for raw link data delivery.
+    /// Other protocols use this for raw link data delivery.
     private var packetCallback: (@Sendable (Data, Packet) async -> Void)?
 
     /// Whether a packet callback is registered on this link.
@@ -400,7 +479,8 @@ public actor Link {
     ///   - destination: Target destination for the link
     ///   - identity: Local identity for authentication
     ///   - hwMtu: Hardware MTU of the next-hop interface (signals MTU in LINKREQUEST)
-    public init(destination: Destination, identity: Identity, hwMtu: Int? = nil) {
+    public init(destination: Destination, identity: Identity, hwMtu: Int? = nil,
+                stampedKeys: (encryption: Curve25519.KeyAgreement.PrivateKey, signing: Curve25519.Signing.PrivateKey)? = nil) {
         self.destination = destination
         self.localIdentity = identity
         self.initiator = true
@@ -411,7 +491,13 @@ public actor Link {
             mtu: UInt32(signaledMtu),
             mode: LinkConstants.MODE_DEFAULT
         )
-        self.request = LinkRequest(destination: destination, signaling: signaling)
+        if let k = stampedKeys {
+            // RNS 1.6 stamped link request: the X25519 public key carries the proof of work.
+            self.request = LinkRequest(destination: destination, ephemeralEncryptionPrivateKey: k.encryption,
+                                       ephemeralSigningPrivateKey: k.signing, signaling: signaling)
+        } else {
+            self.request = LinkRequest(destination: destination, signaling: signaling)
+        }
     }
 
     /// Create link with known ephemeral keys (for testing).
@@ -604,7 +690,7 @@ public actor Link {
     public var stateUpdates: AsyncStream<LinkState> {
         AsyncStream { continuation in
             self.stateContinuation = continuation
-            continuation.yield(self.state)
+            continuation.yield(self.isSendingLRRTT ? .handshake : self.state)
 
             continuation.onTermination = { @Sendable _ in
                 // Cleanup if needed
@@ -633,7 +719,38 @@ public actor Link {
         let linkIdHex = linkId.prefix(8).map { String(format: "%02x", $0) }.joined()
         linkLogger.info("Link \(linkIdHex, privacy: .public) transitioning: \(String(describing: self.state), privacy: .public) -> \(String(describing: newState), privacy: .public)")
         state = newState
+        if newState.isEstablished || newState.isTerminal { stopEstablishmentTimeout() }
+        if isSendingLRRTT, newState == .active { return }
         stateContinuation?.yield(newState)
+    }
+
+    // MARK: - Establishment timeout
+
+    /// Close the link after `timeout` unless it has come up by then.
+    ///
+    /// The watchdog starts only once a link is active, so until this ran out
+    /// nothing ended a link that someone opened and never finished setting up.
+    /// Python's watchdog covers the handshake too (`Link.__watchdog_job`).
+    func startEstablishmentTimeout(_ timeout: TimeInterval) {
+        guard !state.isEstablished, !state.isTerminal else { return }
+        establishmentDeadline = Date().addingTimeInterval(timeout)
+        establishmentTask?.cancel()
+        establishmentTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(timeout))
+            guard !Task.isCancelled else { return }
+            await self?.establishmentTimedOut()
+        }
+    }
+
+    private func establishmentTimedOut() {
+        guard !state.isEstablished else { return }
+        close(reason: .timeout)
+    }
+
+    private func stopEstablishmentTimeout() {
+        establishmentDeadline = nil
+        establishmentTask?.cancel()
+        establishmentTask = nil
     }
 
     // MARK: - Handshake
@@ -680,16 +797,26 @@ public actor Link {
     /// it triggers the responder's link_established callback, completing the
     /// handshake from the responder's perspective.
     ///
-    /// - Parameter proofData: Raw PROOF packet data (99+ bytes)
+    /// - Parameters:
+    ///   - proofData: Raw PROOF packet data (99+ bytes)
+    ///   - interfaceId: Where the proof came in, which is where the link's
+    ///     packets go out.
+    ///   - willActivate: Called once the proof has checked out and the keys are
+    ///     ready, before anyone can see the link as active or the other end is
+    ///     told. What the link hears next can arrive within milliseconds.
     /// - Throws: `LinkError.invalidState` if not in handshake state
     /// - Throws: `LinkError.invalidProof` if validation fails
     /// - Throws: `LinkError.keyDerivationFailed` if ECDH fails
-    public func processProof(_ proofData: Data) async throws {
+    public func processProof(
+        _ proofData: Data,
+        from interfaceId: String? = nil,
+        willActivate: (@Sendable () async -> Void)? = nil
+    ) async throws {
         let linkIdHex = linkId.prefix(8).map { String(format: "%02x", $0) }.joined()
         linkLogger.info("processProof called for link \(linkIdHex, privacy: .public), state=\(String(describing: self.state), privacy: .public)")
         linkLogger.debug("proofData length: \(proofData.count, privacy: .public) bytes")
 
-        guard state == .handshake else {
+        guard state == .handshake, !proofAccepted else {
             linkLogger.error("Not in handshake state, currently \(String(describing: self.state), privacy: .public)")
             throw LinkError.invalidState(expected: "handshake", actual: "\(state)")
         }
@@ -734,15 +861,32 @@ public actor Link {
         try deriveSharedKey()
         linkLogger.info("Shared key derived successfully")
 
+        proofAccepted = true
+        if let interfaceId { setAttachedInterface(interfaceId) }
+        await willActivate?()
+        // Closed meanwhile, by whoever opened it or by its timeout.
+        guard state == .handshake else {
+            throw LinkError.invalidState(expected: "handshake", actual: "\(state)")
+        }
+
         // Transition to active
         lastInbound = Date()
         lastProof = Date() // L10: Track proof receipt for stale detection
         linkLogger.debug("Transitioning to active state...")
+        isSendingLRRTT = true
         transitionState(to: .active)
 
         // Send LRRTT packet to complete handshake from responder's perspective
         // This triggers the responder's link_established callback
+        // Anyone waiting for the link hears that it is up only once the LRRTT
+        // has gone. A request sent ahead of it reaches a responder that is
+        // still in its handshake, which drops it without a word. Python calls
+        // link_established after sending it, too (Link.py `validate_proof`).
         linkLogger.debug("Sending LRRTT packet...")
+        defer {
+            isSendingLRRTT = false
+            if state == .active { stateContinuation?.yield(.active) }
+        }
         try await sendLRRTT()
         linkLogger.debug("LRRTT sent")
 
@@ -974,6 +1118,10 @@ public actor Link {
         attachedInterfaceId = id
     }
 
+    func setRequestInterface(_ id: String?) {
+        requestInterfaceId = id
+    }
+
     #if DEBUG
     /// Test-only helper that forces the link's state without running the
     /// full LRRTT handshake. Skips the `transitionState` validity guard
@@ -1120,9 +1268,32 @@ public actor Link {
                 guard !Task.isCancelled else { break }
 
                 await self.checkLiveness()
-                await self.sweepResourceDeadlines()
+                await self.startResourceSweep()
             }
         }
+    }
+
+    /// Check transfer deadlines every quarter second until no transfer is left.
+    ///
+    /// The deadlines are often shorter than the five seconds between liveness
+    /// checks, and a part lost on Wi-Fi used to wait for the next of those.
+    private func startResourceSweep() {
+        guard resourceSweepTask == nil, state.isEstablished,
+              !(outboundResources.isEmpty && inboundResources.isEmpty) else { return }
+        resourceSweepTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, await self.sweepWhileTransferring() else { return }
+            }
+        }
+    }
+
+    /// One pass. False when there is nothing left to watch.
+    private func sweepWhileTransferring() async -> Bool {
+        await sweepResourceDeadlines()
+        if state.isEstablished, !(outboundResources.isEmpty && inboundResources.isEmpty) { return true }
+        resourceSweepTask = nil
+        return false
     }
 
     /// Give every resource on this link one watchdog pass, and conclude the
@@ -1163,16 +1334,8 @@ public actor Link {
             // returns, and the message stays in `.sending` forever. Which is the
             // precise hang this watchdog exists to end, reintroduced for every
             // attachment over a megabyte.
-            let chain = outboundSegmentChains.removeValue(forKey: hash)
-            let toConclude: Resource
-            if let chain, chain.segmentIndex > 1 {
-                await chain.head.concludeLinkClosed()
-                outboundResources.removeValue(forKey: chain.originalHash)
-                toConclude = chain.head
-                linkLogger.warning("Segment \(chain.segmentIndex, privacy: .public) failed; concluding the transfer head instead")
-            } else {
-                toConclude = resource
-            }
+            let toConclude = dropOutboundTransfer(of: hash) ?? resource
+            await toConclude.concludeLinkClosed()
             await resourceCallbacks?.resourceConcluded(toConclude)
         }
 
@@ -1195,6 +1358,26 @@ public actor Link {
 
             await resourceCallbacks?.resourceConcluded(resource)
         }
+
+        await dropStaleAssemblies(now: now)
+        updateInboundHeld()
+    }
+
+    /// Forget every segment of the split transfer that `hash` belongs to.
+    ///
+    /// - Returns: The transfer's head, which stands for all of it, or nil if
+    ///   `hash` is not part of a split transfer.
+    private func dropOutboundTransfer(of hash: Data) -> Resource? {
+        guard let head = outboundSegmentChains[hash]?.head else { return nil }
+        for (segmentHash, chain) in outboundSegmentChains where chain.head === head {
+            outboundSegmentChains[segmentHash] = nil
+            outboundResources[segmentHash] = nil
+            heldLastParts[segmentHash] = nil
+            segmentsOnFastLink.remove(segmentHash)
+            upcomingSegments.removeValue(forKey: segmentHash)?.task.cancel()
+            outboundResources[chain.originalHash] = nil
+        }
+        return head
     }
 
     /// Check link liveness and transition to stale/closed if needed.
@@ -1235,6 +1418,49 @@ public actor Link {
     private func stopWatchdog() {
         watchdogTask?.cancel()
         watchdogTask = nil
+    }
+
+    deinit {
+        inboundBudget?.setHeld(0, by: inboundBudgetID)
+    }
+
+    // MARK: - Inbound limits
+
+    /// Limit what this link accepts from its peer. Responses to requests made
+    /// from this side are not limited: they were asked for.
+    public func setInboundTransferBudget(_ budget: InboundTransferBudget?) {
+        inboundBudget?.setHeld(0, by: inboundBudgetID)
+        inboundBudget = budget
+        updateInboundHeld()
+    }
+
+    /// Everything inbound this link holds, apart from one resource.
+    private func inboundHeld(without hash: Data? = nil) -> Int {
+        inboundSegmentBytes.reduce(0) { $1.key == hash ? $0 : $0 + $1.value }
+            + inboundSegmentAssemblies.values.reduce(0) { $0 + $1.data.count }
+            + deliveringBytes
+    }
+
+    /// Tell the budget what is held now. Called after anything is let go.
+    private func updateInboundHeld() {
+        guard let inboundBudget else { return }
+        inboundSegmentBytes = inboundSegmentBytes.filter { inboundResources[$0.key] != nil }
+        inboundBudget.setHeld(inboundHeld(), by: inboundBudgetID)
+    }
+
+    /// Drop split transfers whose next segment never came. A keepalive can
+    /// hold a link open for good, and nothing else would let them go.
+    private func dropStaleAssemblies(now: Date) async {
+        guard !inboundSegmentAssemblies.isEmpty else { return }
+        var arriving = Set<Data>()
+        for (hash, resource) in inboundResources {
+            arriving.insert(await resource.originalHash ?? hash)
+        }
+        for (key, assembly) in inboundSegmentAssemblies
+        where !arriving.contains(key) && now.timeIntervalSince(assembly.updatedAt) > Self.inboundAssemblyTimeout {
+            inboundSegmentAssemblies.removeValue(forKey: key)
+            linkLogger.warning("Dropped a split transfer with no next segment (\(assembly.received, privacy: .public) of \(assembly.totalSegments, privacy: .public) held)")
+        }
     }
 
     // MARK: - Teardown
@@ -1295,17 +1521,25 @@ public actor Link {
         // head is the object LXMF registered and tracks, so without this a
         // >1 MiB attachment interrupted by a link drop stays exactly as
         // stranded as it was before any of this.
-        for chain in outboundSegmentChains.values where chain.segmentIndex > 1 {
+        for chain in outboundSegmentChains.values where chain.segmentIndex > 1
+            && !stranded.contains(where: { $0 === chain.head }) {
             stranded.append(chain.head)
         }
 
         outboundResources.removeAll()
         inboundResources.removeAll()
         outboundSegmentChains.removeAll()
+        upcomingSegments.values.forEach { $0.task.cancel() }
+        upcomingSegments.removeAll()
+        heldLastParts.removeAll()
+        segmentsOnFastLink.removeAll()
+        resourceSweepTask?.cancel()
+        resourceSweepTask = nil
         // Partly-assembled inbound split transfers go with them. They are
         // keyed by a chain that cannot continue once the link is gone, and
         // nothing else would ever remove them.
         inboundSegmentAssemblies.removeAll()
+        updateInboundHeld()
         if !stranded.isEmpty {
             linkLogger.warning("Link closing with \(stranded.count, privacy: .public) transfer(s) in flight; concluding them as failed")
             let callbacks = resourceCallbacks
@@ -1314,6 +1548,17 @@ public actor Link {
                     await resource.concludeLinkClosed()
                     await callbacks?.resourceConcluded(resource)
                 }
+            }
+        }
+
+        // Nor can an answer come. Left alone, a request waited out its own
+        // timeout on a link that was gone: 120 s for a mailbox sync, in which
+        // no other sync could start. Hail patch, 22 Dec 2026.
+        let unanswered = pendingRequests
+        pendingRequests.removeAll()
+        if !unanswered.isEmpty {
+            Task {
+                for receipt in unanswered { await receipt.markFailed(reason: "The link closed") }
             }
         }
 
@@ -1465,6 +1710,15 @@ public actor Link {
         try await sendCallback(packet.encode())
     }
 
+    /// The Ed25519 key the peer signs its packet proofs with, Python's
+    /// `Link.peer_sig_pub`: the destination's own key on a link we opened, the
+    /// key sent with the link request on one opened to us.
+    public var peerSigningKey: Data? {
+        initiator
+            ? destination.identity?.signingPublicKey.rawRepresentation
+            : peerSigningPublicKey?.rawRepresentation
+    }
+
     /// Prove a received packet over the link. Mirrors Python's
     /// `RNS.Link.prove_packet`: signs the packet's full hash with the
     /// destination identity's signing key (the responder reuses
@@ -1536,13 +1790,16 @@ public actor Link {
     ///   - isResponse: Whether this is a response resource
     /// - Returns: The created Resource actor
     /// - Throws: LinkError if link is not active
-    public func sendResource(data: Data, metadata: Data? = nil, requestId: Data? = nil, isResponse: Bool = false) async throws -> Resource {
-        try await sendResource(payload: .data(data), metadata: metadata, requestId: requestId, isResponse: isResponse)
+    public func sendResource(data: Data, metadata: Data? = nil, requestId: Data? = nil, isResponse: Bool = false,
+                             appFlag: Bool = false) async throws -> Resource {
+        try await sendResource(payload: .data(data), metadata: metadata, requestId: requestId, isResponse: isResponse,
+                               appFlag: appFlag)
     }
 
     /// Send a resource whose bytes may be read a segment at a time; see
     /// `ResourcePayload`.
-    public func sendResource(payload data: ResourcePayload, metadata: Data? = nil, requestId: Data? = nil, isResponse: Bool = false) async throws -> Resource {
+    public func sendResource(payload data: ResourcePayload, metadata: Data? = nil, requestId: Data? = nil, isResponse: Bool = false,
+                             appFlag: Bool = false) async throws -> Resource {
         guard state.isEstablished else {
             throw LinkError.notActive
         }
@@ -1574,7 +1831,8 @@ public actor Link {
             isResponse: isResponse,
             segmentIndex: 1,
             originalHash: nil,
-            metadataPrefix: metadataPrefix
+            metadataPrefix: metadataPrefix,
+            appFlag: appFlag
         )
 
         // Store resource (hash is available after prepare)
@@ -1592,7 +1850,8 @@ public actor Link {
                 totalSegments: totalSegments,
                 segmentIndex: 1,
                 head: resource,
-                metadataPrefix: metadataPrefix
+                metadataPrefix: metadataPrefix,
+                appFlag: appFlag
             )
         }
 
@@ -1614,6 +1873,7 @@ public actor Link {
         // resource that times out, and it is what lets LXMF's
         // `handleOutboundResourceFailed` see the conclusion on the first attempt
         // rather than the eighth.
+        startResourceSweep()
         do {
             try await resource.sendAdvertisement(linkMDU: LinkConstants.LINK_MDU)
         } catch {
@@ -1643,7 +1903,8 @@ public actor Link {
         segmentIndex: Int,
         originalHash: Data?,
         partSize: Int? = nil,
-        metadataPrefix: Data = Data()
+        metadataPrefix: Data = Data(),
+        appFlag: Bool = false
     ) async throws -> Resource {
         // Only this segment's bytes are taken from the payload, and only now.
         // For a file that is a read, which throws if the file has changed.
@@ -1657,7 +1918,8 @@ public actor Link {
             isResponse: isResponse,
             segmentIndex: segmentIndex,
             originalHash: originalHash,
-            metadataPrefix: metadataPrefix
+            metadataPrefix: metadataPrefix,
+            appFlag: appFlag
         )
 
         // Set send callback that creates proper link DATA packets
@@ -1744,8 +2006,11 @@ public actor Link {
     public func outboundSegmentProgress(
         head: Resource
     ) async -> (segmentIndex: Int, totalSegments: Int, partsSent: Int, numParts: Int)? {
-        for (segmentHash, chain) in outboundSegmentChains where chain.head === head {
-            guard let segment = outboundResources[segmentHash] else { continue }
+        // Two segments are listed while the next one waits for this one's
+        // proof. The earlier is the one being sent.
+        let current = outboundSegmentChains.filter { $0.value.head === head && outboundResources[$0.key] != nil }
+            .min { $0.value.segmentIndex < $1.value.segmentIndex }
+        if let (segmentHash, chain) = current, let segment = outboundResources[segmentHash] {
             return (chain.segmentIndex,
                     chain.totalSegments,
                     await segment.partsSent,
@@ -1760,19 +2025,23 @@ public actor Link {
     /// is the point at which RNS advances the chain (Resource.py:826). Every
     /// segment carries the first segment's hash as `original_hash` so the
     /// receiver can group them.
-    private func advanceSegmentChain(_ chain: OutboundSegmentChain) async throws {
+    private func advanceSegmentChain(_ chain: OutboundSegmentChain, provenHash: Data) async throws {
         let nextIndex = chain.segmentIndex + 1
+
+        // Usually it is built already, and advertised.
+        let upcoming = await upcomingSegments[provenHash]?.task.value
+        if let nextHash = upcomingSegments.removeValue(forKey: provenHash)?.advertisedHash {
+            await sendHeldLastPart(of: nextHash)
+            // One segment fewer on the wire may make room for another.
+            for (hash, live) in outboundSegmentChains where live.head === chain.head && segmentsOnFastLink.contains(hash) {
+                await advertiseUpcomingSegment(after: live, hash: hash)
+            }
+            return
+        }
 
         let segment: Resource
         do {
-            segment = try await prepareOutboundSegment(
-                payload: chain.payload,
-                requestId: chain.requestId,
-                isResponse: chain.isResponse,
-                segmentIndex: nextIndex,
-                originalHash: chain.originalHash,
-                metadataPrefix: chain.metadataPrefix
-            )
+            if let upcoming { segment = upcoming } else { segment = try await prepareSegment(after: chain) }
         } catch {
             // The segment could not be built, which for a file means it
             // changed underneath the transfer. The head stands for the whole
@@ -1784,6 +2053,67 @@ public actor Link {
             throw error
         }
 
+        try await advertise(segment, after: chain)
+    }
+
+    private func prepareSegment(after chain: OutboundSegmentChain) async throws -> Resource {
+        try await prepareOutboundSegment(
+            payload: chain.payload,
+            requestId: chain.requestId,
+            isResponse: chain.isResponse,
+            segmentIndex: chain.segmentIndex + 1,
+            originalHash: chain.originalHash,
+            metadataPrefix: chain.metadataPrefix,
+            appFlag: chain.appFlag
+        )
+    }
+
+    /// Build the segment after `chain`'s while that one is being sent.
+    ///
+    /// A failure here is not the transfer's: the proof path builds the segment
+    /// again, and reports it if that fails too.
+    private func prepareUpcomingSegment(after chain: OutboundSegmentChain, hash: Data) {
+        guard chain.segmentIndex < chain.totalSegments, upcomingSegments[hash] == nil else { return }
+        upcomingSegments[hash] = UpcomingSegment(task: Task { [weak self] in
+            try? await self?.prepareSegment(after: chain)
+        })
+    }
+
+    /// The segment before `hash` is proven, so this one may finish.
+    private func sendHeldLastPart(of hash: Data) async {
+        guard heldLastParts.removeValue(forKey: hash) == true, let segment = outboundResources[hash] else { return }
+        do {
+            try await segment.sendPart(at: segment.numParts - 1)
+        } catch {
+            // The receiver asks again, and is answered this time.
+            linkLogger.error("Failed to send a segment's last part: \(error.localizedDescription, privacy: .public)")
+        }
+        if let chain = outboundSegmentChains[hash] {
+            await advertiseUpcomingSegment(after: chain, hash: hash)
+        }
+    }
+
+    /// Advertise the segment after `hash`, unless it has been or too many are
+    /// on the wire already.
+    private func advertiseUpcomingSegment(after chain: OutboundSegmentChain, hash: Data) async {
+        func hasRoom() -> Bool {
+            outboundSegmentChains.values.filter { $0.head === chain.head }.count < ResourceConstants.SEGMENTS_ON_WIRE
+        }
+        guard hasRoom(), upcomingSegments[hash]?.advertisedHash == nil else { return }
+        guard let segment = await upcomingSegments[hash]?.task.value,
+              let nextHash = await segment.hash,
+              // Neither proven nor dropped while that was being built, and not
+              // advertised by an earlier request for the same last part.
+              outboundSegmentChains[hash] != nil, hasRoom(),
+              upcomingSegments[hash] != nil, upcomingSegments[hash]?.advertisedHash == nil else { return }
+        upcomingSegments[hash]?.advertisedHash = nextHash
+        heldLastParts[nextHash] = false
+        try? await advertise(segment, after: chain)
+    }
+
+    /// Put a built segment on the wire, and start on the one after it.
+    private func advertise(_ segment: Resource, after chain: OutboundSegmentChain) async throws {
+        let nextIndex = chain.segmentIndex + 1
         let segmentHash = await segment.hash ?? Data()
         outboundResources[segmentHash] = segment
         outboundSegmentChains[segmentHash] = OutboundSegmentChain(
@@ -1794,7 +2124,8 @@ public actor Link {
             totalSegments: chain.totalSegments,
             segmentIndex: nextIndex,
             head: chain.head,
-            metadataPrefix: chain.metadataPrefix
+            metadataPrefix: chain.metadataPrefix,
+            appFlag: chain.appFlag
         )
 
         // Inserted, then advertised — and a throw in between used to strand the
@@ -1817,9 +2148,7 @@ public actor Link {
             try await segment.sendAdvertisement(linkMDU: LinkConstants.LINK_MDU)
         } catch {
             linkLogger.error("Advertising segment \(nextIndex, privacy: .public)/\(chain.totalSegments, privacy: .public) failed: \(error, privacy: .public); concluding the transfer head")
-            outboundResources.removeValue(forKey: segmentHash)
-            outboundSegmentChains.removeValue(forKey: segmentHash)
-            outboundResources.removeValue(forKey: chain.originalHash)
+            _ = dropOutboundTransfer(of: segmentHash)
             await chain.head.concludeLinkClosed()
             await resourceCallbacks?.resourceConcluded(chain.head)
             throw error
@@ -1951,7 +2280,8 @@ public actor Link {
     ///   - context: Resource packet context (0x01-0x07) from wire packet
     ///   - data: Packet payload (no context byte)
     public func handleResourcePacket(context: UInt8, data: Data) async {
-        resourceDebugLog("RESOURCE packet: ctx=0x\(String(format: "%02x", context)), data=\(data.count)B")
+        // Not `resourceDebugLog`: that opens and closes a file, and this runs
+        // for every part.
         linkLogger.debug("Received resource packet: context=0x\(String(format: "%02x", context), privacy: .public), data=\(data.count, privacy: .public) bytes")
 
         // This packet is traffic on the link, so it is proof the link is alive.
@@ -2032,13 +2362,17 @@ public actor Link {
                 throw ResourceError.dataTooLarge(size: advertisement.numParts, max: maxPlausibleParts)
             }
 
+            guard advertisement.dataSize >= 0 else {
+                throw ResourceError.dataTooLarge(size: advertisement.dataSize, max: ResourceConstants.MAX_EFFICIENT_SIZE)
+            }
+
             // Create inbound resource
             let resource = Resource(advertisement: advertisement, link: self)
 
             // Check acceptance strategy
             // Auto-accept resources with requestId matching a pending request (response resources)
             // This matches Python Link.py behavior where response resources bypass strategy
-            let shouldAccept: Bool
+            var shouldAccept: Bool
             // Whether a refusal is said on the wire. Python sends a reject
             // only when an application was asked and said no (Link.py:1064-
             // 1065); a link with no strategy that could accept does nothing
@@ -2063,11 +2397,33 @@ public actor Link {
                         shouldAccept = false
                     }
                 }
+
+                // Python's LXMF turns an oversize delivery down here, by its
+                // advertised size (LXMRouter.py `delivery_resource_advertised`).
+                if shouldAccept, let inboundBudget {
+                    let hash = advertisement.hash
+                    let decision = inboundBudget.decide(
+                        on: advertisement, link: inboundBudgetID,
+                        linkHolds: inboundHeld(without: hash),
+                        isContinuing: inboundSegmentAssemblies[advertisement.originalHash] != nil)
+                    shouldAccept = decision == .accept
+                    sendsReject = decision == .refuse
+                    if shouldAccept {
+                        inboundSegmentBytes[hash] = InboundTransferBudget.segmentBytes(of: advertisement)
+                    } else {
+                        // A refused segment ends its transfer.
+                        if sendsReject, inboundSegmentAssemblies.removeValue(forKey: advertisement.originalHash) != nil {
+                            updateInboundHeld()
+                        }
+                        linkLogger.warning("Incoming transfer of \(advertisement.dataSize, privacy: .public) bytes not taken: \(String(describing: decision), privacy: .public), \(inboundBudget.totalHeld, privacy: .public) bytes held")
+                    }
+                }
             }
 
             if shouldAccept {
-                // Accept the resource
-                let hash = await resource.hash ?? Data()
+                // Accept the resource. No await between the budget's answer
+                // and this line, or the room just taken could be given back.
+                let hash = advertisement.hash
                 inboundResources[hash] = resource
                 let hashHex = hash.prefix(8).map { String(format: "%02x", $0) }.joined()
                 resourceDebugLog("ACCEPT: resource \(hashHex), size=\(advertisement.dataSize), parts=\(advertisement.numParts)")
@@ -2095,6 +2451,15 @@ public actor Link {
                     }
                     return try token.decrypt(ciphertext)
                 }
+
+                // A segment that comes while the one before it is still being
+                // received starts from what that one knows so far.
+                for other in inboundResources.values where other !== resource {
+                    let window = await other.learnedWindow
+                    if window.isFast { learnedWindow = window }
+                }
+                if let learnedWindow { await resource.adoptWindow(learnedWindow) }
+                startResourceSweep()
 
                 // Accept the resource (starts requesting parts)
                 try await resource.accept()
@@ -2169,15 +2534,39 @@ public actor Link {
                 await resource.transitionToTransferring()
             }
 
+            if let chain = outboundSegmentChains[resourceHash] {
+                prepareUpcomingSegment(after: chain, hash: resourceHash)
+                // A receiver asks for this many at once only after measuring a
+                // fast link, and Python's measures as Hail's does. Before the
+                // parts, so that the first request for the next segment is here
+                // by the time they are out.
+                if requestedHashes.count / mapHashLen > ResourceConstants.WINDOW_MAX_SLOW {
+                    segmentsOnFastLink.insert(resourceHash)
+                    await advertiseUpcomingSegment(after: chain, hash: resourceHash)
+                }
+            }
+
             guard let hashmap = await resource.hashmap else { continue }
 
             // Send all requested parts
+            let lastIndex = await resource.numParts - 1
+            var nextIndex = 0
             var offset = 0
             var sentCount = 0
             var missCount = 0
             while offset + mapHashLen <= requestedHashes.count {
                 let partHash = Data(requestedHashes[requestedHashes.startIndex + offset ..< requestedHashes.startIndex + offset + mapHashLen])
-                if let partIndex = ResourceHashmap.findPartIndex(for: partHash, in: hashmap) {
+                // Asked for in order, so the next one is just after the last.
+                let known = hashmap.count / mapHashLen
+                if let partIndex = ResourceHashmap.findPartIndex(for: partHash, in: hashmap, within: min(nextIndex, known)..<known)
+                    ?? ResourceHashmap.findPartIndex(for: partHash, in: hashmap) {
+                    nextIndex = partIndex + 1
+                    offset += mapHashLen
+                    // Its turn comes when the segment before this is proven.
+                    if partIndex == lastIndex, heldLastParts[resourceHash] != nil {
+                        heldLastParts[resourceHash] = true
+                        continue
+                    }
                     // `sendFragment`'s own credit wait (BLE peripheral role,
                     // `CoreBluetoothBLEDriver.sendCreditAttempts`) already
                     // absorbs a queue that is briefly full — but when this
@@ -2222,8 +2611,8 @@ public actor Link {
                     }
                 } else {
                     missCount += 1
+                    offset += mapHashLen
                 }
-                offset += mapHashLen
             }
             linkLogger.info("Sent \(sentCount, privacy: .public) parts, \(missCount, privacy: .public) hash misses for \(resHashHex, privacy: .public)")
 
@@ -2258,6 +2647,9 @@ public actor Link {
                 }
             }
 
+            if let chain = outboundSegmentChains[resourceHash], await resource.state == .awaitingProof {
+                await advertiseUpcomingSegment(after: chain, hash: resourceHash)
+            }
             return
         }
 
@@ -2275,27 +2667,44 @@ public actor Link {
         guard data.count > 0 else { return }
 
         // Find the inbound resource that's currently transferring
-        // (there should typically be only one active at a time per link)
-        for (hash, resource) in inboundResources {
+        // Parts don't say which resource they belong to. Several segments can be
+        // on their way at once, and a run of parts is usually for the same one,
+        // so that is the first to be tried.
+        var candidates = Array(inboundResources)
+        if let recent = candidates.firstIndex(where: { $0.key == lastPartResource }) { candidates.swapAt(0, recent) }
+        for (hash, resource) in candidates {
             let resourceState = await resource.state
             guard resourceState == .transferring else { continue }
 
+            // Whether this part was the one that finished the segment. Parts
+            // are handled concurrently, so a stray one can fail here while
+            // another is still putting the finished segment together.
+            var finishedSegment = false
             do {
                 let complete = try await resource.handlePartPacket(data)
+                finishedSegment = complete
+                lastPartResource = hash
                 let total = await resource.numParts
                 let received = await resource.receivedCount
-                resourceDebugLog("PART: \(received)/\(total), complete=\(complete), data=\(data.count)B")
                 linkLogger.debug("Part received (\(received, privacy: .public)/\(total, privacy: .public)), complete=\(complete, privacy: .public)")
 
                 if complete {
+                    learnedWindow = await resource.learnedWindow
+
                     // Resource transfer complete - assemble and send proof
                     let provenSegment = try await resource.assemble()
-                    resourceDebugLog("COMPLETE: assembled \(provenSegment.count)B, sending proof")
-                    linkLogger.info("Resource assembled \(provenSegment.count, privacy: .public) bytes, sending proof")
+                    resourceDebugLog("COMPLETE: assembled \(provenSegment.count)B")
+                    linkLogger.info("Resource assembled \(provenSegment.count, privacy: .public) bytes")
 
                     // The proof must be computed over this segment alone, so it
-                    // is sent before any reassembled payload is adopted below.
-                    try await resource.sendProof()
+                    // is made before any reassembled payload is adopted below.
+                    // Every segment but the last is proven at once, which is
+                    // what asks for the next one. The last waits for the
+                    // application: it tells the sender the whole transfer
+                    // arrived.
+                    let proof = try await resource.makeProof()
+                    let isLastSegment = await resource.segmentIndex >= resource.totalSegments
+                    if !isLastSegment { try await resource.sendProof(proof) }
 
                     // Remove from tracking before any early return, so a stalled
                     // segment of a split transfer cannot wedge the link's
@@ -2315,17 +2724,19 @@ public actor Link {
                     let assembledData: Data
 
                     // Metadata comes off the front of the first segment — after
-                    // the proof above, which covers it. A no-op for a resource
+                    // the proof above is made, which covers it. A no-op for a resource
                     // without the `x` flag.
                     let segmentData = try await resource.takeMetadata()
 
                     if totalSegments > 1 {
                         let chainKey = await resource.originalHash ?? hash
+                        let advertisedSize = await resource.originalSize
                         var assembly = inboundSegmentAssemblies[chainKey]
                             ?? InboundSegmentAssembly(
                                 data: Data(),
                                 received: 0,
-                                totalSegments: totalSegments
+                                totalSegments: totalSegments,
+                                advertisedSize: advertisedSize
                             )
                         // Segments are taken strictly in order. Without this a
                         // sender could complete segment 1 and advertise it again,
@@ -2335,6 +2746,9 @@ public actor Link {
                         // dropped and the chain kept, so a sender repeating itself
                         // after a lost proof still finishes; a gap ends the chain.
                         let step = assembly.step(forSegment: segmentIndex, of: totalSegments)
+                        // Out of the table while it grows. With a reference left
+                        // there, the append copies everything received so far.
+                        if step == .append { inboundSegmentAssemblies.removeValue(forKey: chainKey) }
                         guard step == .append else {
                             if step == .repeatOfHeld {
                                 linkLogger.warning("Ignored a repeat of segment \(segmentIndex, privacy: .public)/\(totalSegments, privacy: .public)")
@@ -2342,14 +2756,24 @@ public actor Link {
                                 inboundSegmentAssemblies.removeValue(forKey: chainKey)
                                 linkLogger.warning("Dropped a segmented transfer that arrived out of order (\(segmentIndex, privacy: .public) after \(assembly.received, privacy: .public))")
                             }
+                            updateInboundHeld()
+                            return
+                        }
+                        guard segmentData.count <= assembly.advertisedSize - assembly.data.count else {
+                            inboundSegmentAssemblies.removeValue(forKey: chainKey)
+                            updateInboundHeld()
+                            linkLogger.warning("Dropped a split transfer that grew past the \(assembly.advertisedSize, privacy: .public) bytes it advertised")
+                            await resource.setReassembledData(Data())
                             return
                         }
                         assembly.data.append(segmentData)
                         assembly.received += 1
+                        assembly.updatedAt = Date()
                         if segmentIndex == 1 { assembly.metadata = await resource.metadata }
 
                         guard segmentIndex >= totalSegments else {
                             inboundSegmentAssemblies[chainKey] = assembly
+                            updateInboundHeld()
                             linkLogger.info("Segment \(segmentIndex, privacy: .public)/\(totalSegments, privacy: .public) received, awaiting next")
                             return
                         }
@@ -2365,6 +2789,29 @@ public actor Link {
                         await resource.adoptMetadata(assembly.metadata)
                     } else {
                         assembledData = segmentData
+                    }
+                    // Still in memory until the application has taken it.
+                    deliveringBytes += assembledData.count
+                    updateInboundHeld()
+                    defer {
+                        deliveringBytes -= assembledData.count
+                        updateInboundHeld()
+                    }
+
+                    // Prove it, unless the application could not keep it. The
+                    // sender then hears nothing, as when a proof is lost, and
+                    // its own deadline makes it try again. Not a reject: a
+                    // Python sender takes that as final (LXMessage.py:595).
+                    if await resourceCallbacks?.resourceAssembled(resource) ?? true {
+                        do {
+                            try await resource.sendProof(proof)
+                        } catch {
+                            // The data is here and taken; only the sender does
+                            // not know yet.
+                            linkLogger.error("Resource proof not sent: \(error, privacy: .public)")
+                        }
+                    } else {
+                        linkLogger.warning("Resource was not kept; leaving it unproven")
                     }
 
                     // If this resource is a response to a pending request,
@@ -2402,7 +2849,28 @@ public actor Link {
                 }
                 return
             } catch {
+                // A part this segment didn't want says nothing about the
+                // segment, and may belong to another one.
+                guard finishedSegment else { continue }
                 linkLogger.error("Part handling error: \(error, privacy: .public)")
+                // Every part is in and it still isn't what was advertised.
+                // Nothing will ask for it again, so let it go, as Python does
+                // with a corrupt resource (Resource.py:732-740).
+                let ended = await resource.state
+                if ended == .complete {
+                    // Whole, but its proof couldn't be sent.
+                    inboundResources.removeValue(forKey: hash)
+                    updateInboundHeld()
+                    return
+                }
+                if ended == .assembling {
+                    inboundResources.removeValue(forKey: hash)
+                    inboundSegmentAssemblies.removeValue(forKey: await resource.originalHash ?? hash)
+                    updateInboundHeld()
+                    await resource.concludeLinkClosed()
+                    await resourceCallbacks?.resourceConcluded(resource)
+                }
+                return
             }
         }
     }
@@ -2459,6 +2927,7 @@ public actor Link {
 
                     // Remove from tracking
                     outboundResources.removeValue(forKey: hash)
+                    segmentsOnFastLink.remove(hash)
 
                     // A split transfer only concludes once its final segment is
                     // proven; until then this proof just unblocks the next
@@ -2476,7 +2945,7 @@ public actor Link {
                         }
 
                         if chain.segmentIndex < chain.totalSegments {
-                            try await advanceSegmentChain(chain)
+                            try await advanceSegmentChain(chain, provenHash: hash)
                             return
                         }
 
@@ -2531,11 +3000,12 @@ public actor Link {
             return
         }
 
-        // Extract wire segment number (0-based) from msgpack
+        // Extract wire segment number (0-based) from msgpack. Bounded because
+        // it comes off the network and is multiplied by the segment length.
         let wireSegment: Int
         switch arr[0] {
-        case .int(let i): wireSegment = Int(i)
-        case .uint(let u): wireSegment = Int(u)
+        case .int(let i) where (0...Int64(UInt16.max)).contains(i): wireSegment = Int(i)
+        case .uint(let u) where u <= UInt64(UInt16.max): wireSegment = Int(u)
         default:
             linkLogger.error("Invalid segment number in HMU")
             return
@@ -2572,9 +3042,10 @@ public actor Link {
                     // dropping the resource out of the dictionary the watchdog
                     // sweeps — so the message could never be concluded by
                     // anything, ever again.
-                    try? await resource.transitionState(to: .rejected)
+                    let concluded = dropOutboundTransfer(of: hash) ?? resource
+                    try? await concluded.transitionState(to: .rejected)
                     outboundResources.removeValue(forKey: hash)
-                    await resourceCallbacks?.resourceConcluded(resource)
+                    await resourceCallbacks?.resourceConcluded(concluded)
                     return
                 }
             }
@@ -2605,9 +3076,10 @@ public actor Link {
             // Check outbound resources
             for (hash, resource) in outboundResources {
                 if let resourceHash = await resource.hash, Data(cancelHash) == resourceHash {
-                    try? await resource.transitionState(to: .cancelled)
+                    let concluded = dropOutboundTransfer(of: hash) ?? resource
+                    try? await concluded.transitionState(to: .cancelled)
                     outboundResources.removeValue(forKey: hash)
-                    await resourceCallbacks?.resourceConcluded(resource)
+                    await resourceCallbacks?.resourceConcluded(concluded)
                     return
                 }
             }
@@ -2621,6 +3093,7 @@ public actor Link {
                     // as the watchdog path does; otherwise they stay resident
                     // and a fresh segment 1 is appended to them.
                     inboundSegmentAssemblies.removeValue(forKey: await resource.originalHash ?? hash)
+                    updateInboundHeld()
                     await resourceCallbacks?.resourceConcluded(resource)
                     return
                 }

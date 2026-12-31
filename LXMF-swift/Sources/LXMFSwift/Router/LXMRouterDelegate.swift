@@ -33,6 +33,26 @@ public protocol LXMRouterDelegate: AnyObject, Sendable {
     ///   - message: The validated incoming message
     func router(_ router: LXMRouter, didReceiveMessage message: LXMessage)
 
+    /// Called when a signal arrives: a read receipt, a typing mark, or
+    /// whatever else `setSignalPrefixes` names. Its signature is verified, and
+    /// it has not been stored. See LXMRouter+Signals.
+    ///
+    /// - Parameters:
+    ///   - router: The router that received it
+    ///   - signal: The unpacked message
+    func router(_ router: LXMRouter, didReceiveSignal signal: LXMessage)
+
+    /// Called when a message arrived and could not be saved.
+    ///
+    /// It was not confirmed to its sender or its mailbox, so it should come
+    /// again; `didReceiveMessage` is not called for it.
+    ///
+    /// - Parameters:
+    ///   - router: The router that received the message
+    ///   - message: The message that was not kept
+    ///   - error: What the database said
+    func router(_ router: LXMRouter, didFailToSave message: LXMessage, error: Error)
+
     /// Called when an outbound message state changes.
     ///
     /// This is invoked for state transitions during delivery attempts,
@@ -148,6 +168,14 @@ public extension LXMRouterDelegate {
 
     func router(_ router: LXMRouter, didReceiveMessage message: LXMessage) {
         // Default: no-op
+    }
+
+    func router(_ router: LXMRouter, didReceiveSignal signal: LXMessage) {
+        // Default: no-op
+    }
+
+    func router(_ router: LXMRouter, didFailToSave message: LXMessage, error: Error) {
+        // Default: no action
     }
 
     func router(_ router: LXMRouter, didUpdateMessage message: LXMessage) {

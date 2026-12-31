@@ -118,6 +118,8 @@ final class ResourceSweepTests: XCTestCase {
         let state = await resource.state
         XCTAssertEqual(state, .failed,
                        ".failed is what LXMF re-queues on; .cancelled is terminal to it")
+        let unanswered = await resource.offerWentUnanswered
+        XCTAssertTrue(unanswered, "Nobody asked for a part, which LXMF waits out rather than counts")
         let stillTracked = await link.tracksOutboundResourceForTesting(hash)
         XCTAssertFalse(stillTracked, "A concluded resource must not stay in the table")
     }

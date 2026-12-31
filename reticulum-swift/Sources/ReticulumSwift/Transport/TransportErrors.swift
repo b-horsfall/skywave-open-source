@@ -35,6 +35,9 @@ public enum TransportError: Error, Sendable, Equatable {
     /// for an announce.
     case noPathAvailable(destinationHash: Data)
 
+    /// A link request stamp could not be generated in time (RNS 1.6, Link.STAMP_FAILURE).
+    case stampGenerationFailed(destinationHash: Data)
+
     /// Interface with the specified ID not found.
     ///
     /// The interface may have been removed or never added.
@@ -73,6 +76,10 @@ public enum TransportError: Error, Sendable, Equatable {
     /// Common causes: no route to host, connection refused, DNS failure.
     case connectionWaiting(host: String, port: UInt16, reason: String)
 
+    /// The machine answered, and nothing was listening on the port: the server
+    /// is down, rather than out of reach.
+    case connectionRefused(host: String, port: UInt16, reason: String)
+
     // MARK: - Equatable
 
     public static func == (lhs: TransportError, rhs: TransportError) -> Bool {
@@ -95,6 +102,8 @@ public enum TransportError: Error, Sendable, Equatable {
             return lhsHost == rhsHost && lhsPort == rhsPort
         case (.connectionWaiting(let lhsHost, let lhsPort, let lhsReason), .connectionWaiting(let rhsHost, let rhsPort, let rhsReason)):
             return lhsHost == rhsHost && lhsPort == rhsPort && lhsReason == rhsReason
+        case (.connectionRefused(let lhsHost, let lhsPort, let lhsReason), .connectionRefused(let rhsHost, let rhsPort, let rhsReason)):
+            return lhsHost == rhsHost && lhsPort == rhsPort && lhsReason == rhsReason
         default:
             return false
         }
@@ -111,6 +120,8 @@ extension TransportError: LocalizedError {
         case .noPathAvailable(let hash):
             let hexPrefix = hash.prefix(4).map { String(format: "%02x", $0) }.joined()
             return "No path available to destination \(hexPrefix)..."
+        case .stampGenerationFailed:
+            return "Could not generate the stamp this destination requires for a link"
         case .interfaceNotFound(let id):
             return "Interface not found: \(id)"
         case .noInterfacesAvailable:
@@ -124,7 +135,8 @@ extension TransportError: LocalizedError {
             return "Invalid packet: \(reason)"
         case .connectionTimedOut(let host, let port):
             return "Connection timed out to \(host):\(port)"
-        case .connectionWaiting(let host, let port, let reason):
+        case .connectionWaiting(let host, let port, let reason),
+             .connectionRefused(let host, let port, let reason):
             return "Cannot reach \(host):\(port) — \(reason)"
         }
     }

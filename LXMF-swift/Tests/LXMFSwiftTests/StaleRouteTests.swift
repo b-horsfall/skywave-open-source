@@ -54,6 +54,7 @@ final class StaleRouteTests: XCTestCase {
     private var dbPath: String!
     private let me = Identity()
     private let peer = Identity()
+    private var announced: UInt8 = 0
     private var address: Data { Destination.hash(identity: peer, appName: "lxmf", aspects: ["delivery"]) }
 
     override func setUp() {
@@ -78,10 +79,14 @@ final class StaleRouteTests: XCTestCase {
         return (router, transport, hub, reports)
     }
 
+    /// Each announcement is newer than the last. The table refuses an older
+    /// one, even in place of an expired route (#328).
     private func remember(on transport: ReticulumTransport) async {
+        announced += 1
+        let blob = Data((0..<5).map { _ in UInt8.random(in: 0...255) }) + Data([0, 0, 0, 0, announced])
         await transport.getPathTable().record(entry: PathEntry(
             destinationHash: address, publicKeys: peer.publicKeys, interfaceId: "hub", hopCount: 1,
-            randomBlob: Data((0..<10).map { _ in UInt8.random(in: 0...255) })))
+            randomBlob: blob))
     }
 
     // MARK: A link that never comes up
@@ -100,7 +105,7 @@ final class StaleRouteTests: XCTestCase {
         await router.setCarrierAvailable(true)
         await router.makeEverythingDueForTesting()
 
-        await router.processOutbound()          // one real dial, about 12 s, nothing answers
+        await router.processOutboundWhenIdle()          // one real dial, about 12 s, nothing answers
 
         var pending = await router.pendingOutbound
         XCTAssertEqual(pending.map(\.hash), [message.hash], "Still waiting, not failed")
@@ -113,11 +118,54 @@ final class StaleRouteTests: XCTestCase {
         // The next look is not an attempt either, whatever the hub answers.
         await remember(on: transport)
         await router.makeEverythingDueForTesting()
-        await router.processOutbound()
+        await router.processOutboundWhenIdle()
         pending = await router.pendingOutbound
         XCTAssertEqual(pending.map(\.hash), [message.hash])
         let failed = await reports.failed
         XCTAssertEqual(failed, [], "It is the age limit that ends a wait, not eight dials")
+    }
+
+    // MARK: Handing off to the mailbox
+
+    /// A direct message that asked for it goes to the propagation node once
+    /// the first path request has found nothing (Day and iPad mini, 14 Dec).
+    func testADirectMessageWithNoRouteIsHandedToThePropagationNode() async throws {
+        let (router, _, _, reports) = try await makeRouter()
+        await router.setOutboundPropagationNode(Data(repeating: 0xAB, count: 16))
+        var message = LXMessage(destinationHash: address, sourceIdentity: me, content: Data("hi".utf8),
+                                title: Data(), fields: nil, desiredMethod: .direct)
+        message.tryPropagationOnFail = true
+        try await router.handleOutbound(&message)
+
+        await router.processOutboundWhenIdle()          // no path: asks for one and waits
+        var pending = await router.pendingOutbound
+        XCTAssertEqual(pending.first?.method, .direct, "The first path request gets its wait")
+
+        // Still no path: handed off. A scheduled pass can be running at the
+        // same moment and skip ours, so look a few times.
+        for _ in 0..<20 where pending.first?.method != .propagated {
+            await router.makeEverythingDueForTesting()
+            await router.processOutboundWhenIdle()
+            pending = await router.pendingOutbound
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(pending.first?.method, .propagated)
+        let handed = await reports.deferrals.filter { $0.reason == LXMRouter.HANDED_TO_PROPAGATION }
+        XCTAssertEqual(handed.count, 1)
+    }
+
+    /// Without the flag (the person chose Direct) it keeps waiting direct.
+    func testADirectOnlyMessageIsNotHandedOff() async throws {
+        let (router, _, _, _) = try await makeRouter()
+        await router.setOutboundPropagationNode(Data(repeating: 0xAB, count: 16))
+        var message = LXMessage(destinationHash: address, sourceIdentity: me, content: Data("hi".utf8),
+                                title: Data(), fields: nil, desiredMethod: .direct)
+        try await router.handleOutbound(&message)
+        await router.processOutboundWhenIdle()
+        await router.makeEverythingDueForTesting()
+        await router.processOutboundWhenIdle()
+        let pending = await router.pendingOutbound
+        XCTAssertEqual(pending.first?.method, .direct)
     }
 
     /// The review's case: a hub that keeps answering the path request for a dead
@@ -134,7 +182,7 @@ final class StaleRouteTests: XCTestCase {
         }
         await remember(on: transport)
         await router.setCarrierAvailable(true)
-        await router.processOutbound()          // one dial of about 12 s; the siblings are held
+        await router.processOutboundWhenIdle()          // one dial of about 12 s; the siblings are held
 
         var dials = await hub.linkRequests()
         XCTAssertEqual(dials, 1, "One dial for three messages to one peer")
@@ -142,7 +190,9 @@ final class StaleRouteTests: XCTestCase {
         // The hub answers the path request, again and again.
         for _ in 0..<3 {
             await remember(on: transport)
-            await router.processOutbound()
+            await router.processOutboundWhenIdle()
+            // The pump's own pass may have had them in hand already.
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
         dials = await hub.linkRequests()
         XCTAssertEqual(dials, 1, "A path the hub hands back is not a reason to dial again before the wait is up")
@@ -174,12 +224,12 @@ final class StaleRouteTests: XCTestCase {
         try await router.handleOutbound(&message)
         await remember(on: transport)
         await router.setCarrierAvailable(true)
-        await router.processOutbound()
+        await router.processOutboundWhenIdle()
         var waits = await router.staleRouteWaits
         XCTAssertEqual(waits[address], LXMRouter.PATH_REQUEST_WAIT)
 
         await router.cancelPending(message.hash)
-        await router.processOutbound()
+        await router.processOutboundWhenIdle()
         waits = await router.staleRouteWaits
         XCTAssertTrue(waits.isEmpty)
     }

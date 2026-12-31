@@ -63,7 +63,8 @@ final class LXMFOutboundResourceHandler: ResourceCallbacks, @unchecked Sendable 
             routerLogger.warning("Outbound resource \(resHex) concluded in non-complete state \(String(describing: state)); marking message for retry / failure per python parity")
             await router.handleOutboundResourceFailed(
                 resourceHash: resourceHash, resourceState: state,
-                link: await resource.link
+                link: await resource.link,
+                unanswered: await resource.offerWentUnanswered
             )
         }
     }
@@ -100,11 +101,46 @@ extension LXMRouter {
     /// Reference: Python LXMRouter opportunistic send (lines 2600-2630)
     /// Reference: RNS Identity.encrypt() for SINGLE destination encryption
     public func sendOpportunistic(_ message: inout LXMessage) async throws {
-        guard let transport = self.transport else {
-            throw LXMFError.transportNotAvailable
+        let (packet, expectedProof) = try await opportunisticPacket(for: message)
+
+        // Update message state
+        message.state = .sending
+
+        // With the same clock on its proof as a link packet has. Python keeps
+        // the message queued and sends it again until it is proven
+        // (`process_outbound`, LXMRouter.py:2805-2826).
+        let msgHash = message.hash
+        let token = registerAwaitingLinkProof(message, link: nil, proofHash: packet.getTruncatedHash())
+        do {
+            try await sendAwaitingProof(packet, expectedProof) { [weak self] in
+                await self?.handleDeliveryProofReceived(messageHash: msgHash)
+            }
+        } catch {
+            awaitingLinkProof.removeValue(forKey: msgHash)
+            throw error
         }
 
-        guard let pathTable = self.pathTable else {
+        await startLinkPacketTimer(for: msgHash, token: token, link: nil)
+
+        // Mark as sent, unless the proof beat us here, as in `sendDirect`.
+        if let stored = try? await database.getMessage(id: msgHash), stored.state == .delivered {
+            message.state = .delivered
+        } else {
+            message.state = .sent
+        }
+
+        // Notify delegate
+        notifyUpdate(message)
+    }
+
+    /// Encrypt a packed message to its recipient, as one packet, with the proof
+    /// that would show they have it.
+    ///
+    /// Skywave patch: this and `sendAwaitingProof` are the body of
+    /// `sendOpportunistic`, on their own so that `sendSignal` sends the same
+    /// packet without the message bookkeeping.
+    func opportunisticPacket(for message: LXMessage) async throws -> (Packet, ExpectedProof) {
+        guard self.transport != nil, let pathTable = self.pathTable else {
             throw LXMFError.transportNotAvailable
         }
 
@@ -143,16 +179,25 @@ extension LXMRouter {
             // expired, or been expired by a failed link, is not a forgotten
             // key. Without any entry there is nothing to encrypt to, as in
             // Python, where no message can be made for an unknown identity.
-            guard let pathEntry = await pathTable.recall(destinationHash: message.destinationHash) else {
+            if let pathEntry = await pathTable.recall(destinationHash: message.destinationHash) {
+                // Get recipient's encryption public key (use ratchet if
+                // available, otherwise base key). When a destination announces
+                // with a ratchet, we MUST use the ratchet key for forward
+                // secrecy.
+                effectiveKey = pathEntry.effectiveEncryptionKey
+                pathRatchet = pathEntry.ratchet
+                publicKeysForHash = pathEntry.publicKeys
+            } else if let cached = recallIdentity(message.destinationHash) {
+                // Heard before, but the path entry is gone (culled, or never
+                // stored because they reached us over a link): their base key
+                // is still theirs. No ratchet is known, as in Python when
+                // `Identity.recall` has keys and `known_ratchets` has nothing.
+                effectiveKey = cached.encryptionPublicKey.rawRepresentation
+                pathRatchet = nil
+                publicKeysForHash = cached.publicKeys
+            } else {
                 throw LXMFError.destinationNotFound
             }
-            // Get recipient's encryption public key (use ratchet if
-            // available, otherwise base key). When a destination announces
-            // with a ratchet, we MUST use the ratchet key for forward
-            // secrecy.
-            effectiveKey = pathEntry.effectiveEncryptionKey
-            pathRatchet = pathEntry.ratchet
-            publicKeysForHash = pathEntry.publicKeys
         }
         let hasRatchet = pathRatchet != nil && pathRatchet!.count == 32
         let keyHex = effectiveKey.prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -214,34 +259,37 @@ extension LXMRouter {
             data: encryptedData              // Encrypted payload
         )
 
-        // Update message state
-        message.state = .sending
+        // Only the recipient's own signature counts as delivered: the signing
+        // key is the second half of the public keys the packet was encrypted to.
+        let expectedProof = ExpectedProof(packetHash: packet.getFullHash(),
+                                          signingKey: Data(publicKeysForHash.suffix(32)))
+        return (packet, expectedProof)
+    }
+
+    /// Put a packet on the wire with `onProof` waiting for the recipient's
+    /// proof of it.
+    func sendAwaitingProof(_ packet: Packet, _ expectedProof: ExpectedProof,
+                           onProof: (@Sendable () async -> Void)?) async throws {
+        guard let transport = self.transport else {
+            throw LXMFError.transportNotAvailable
+        }
 
         // Register proof callback BEFORE sending to avoid race condition.
         // The proof might arrive before we get a chance to register after send.
         let packetTruncatedHash = packet.getTruncatedHash()
-        let truncHashHex = packetTruncatedHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-        let msgHash = message.hash
-        let msgHashHex = msgHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-        routerLogger.info("Registering proof callback: packetHash=\(truncHashHex), msgHash=\(msgHashHex)")
-        await transport.registerProofCallback(truncatedHash: packetTruncatedHash) { [weak self] in
-            await self?.handleDeliveryProofReceived(messageHash: msgHash)
+        if let onProof {
+            await transport.registerProofCallback(expectedProof, callback: onProof)
         }
 
         // Send via transport
         do {
+            await transport.logRoute(of: "single packet", to: packet.destination)
             try await transport.send(packet: packet)
         } catch {
             // Remove proof callback on send failure
             await transport.removeProofCallback(truncatedHash: packetTruncatedHash)
             throw error
         }
-
-        // Mark as sent
-        message.state = .sent
-
-        // Notify delegate
-        notifyUpdate(message)
     }
 
     // MARK: - Direct Delivery
@@ -283,6 +331,7 @@ extension LXMRouter {
             let linkId = await link.linkId
             let linkIdHex = linkId.prefix(8).map { String(format: "%02x", $0) }.joined()
             directSendLogger.info("link established: linkId=\(linkIdHex)")
+            await transport.logRoute(of: "direct send", to: message.destinationHash, link: link)
         } catch {
             directSendLogger.error("link establishment failed: \(error)")
             throw error
@@ -329,6 +378,9 @@ extension LXMRouter {
         // Send based on message size
         if packed.count <= LXMFConstants.LINK_PACKET_MAX_CONTENT {
             // Small enough for link DATA packet
+            guard let signingKey = await link.peerSigningKey else {
+                throw LXMFError.linkFailed("no key to check the delivery proof with")
+            }
             // IMPORTANT: Link packets must be encrypted using the link's derived key
             let encrypted: Data
             do {
@@ -378,11 +430,13 @@ extension LXMRouter {
             do {
                 try await sendLinkDataWithProofCallback(
                     packet: packet,
+                    signingKey: signingKey,
                     messageHash: message.hash,
                     transport: transport
                 )
             } catch {
                 awaitingLinkProof.removeValue(forKey: message.hash)
+                if Self.neverLeft(error) { await transport.linkWouldNotSend(link) }
                 throw error
             }
             await startLinkPacketTimer(for: message.hash, token: token, link: link)
@@ -397,7 +451,13 @@ extension LXMRouter {
             let outboundHandler = LXMFOutboundResourceHandler(router: self)
             await link.setResourceCallbacks(outboundHandler)
 
-            let resource = try await link.sendResource(data: packed, requestId: nil, isResponse: false)
+            let resource: Resource
+            do {
+                resource = try await link.sendResource(data: packed, requestId: nil, isResponse: false)
+            } catch {
+                if Self.neverLeft(error) { await transport.linkWouldNotSend(link) }
+                throw error
+            }
             let numParts = await resource.numParts
             let resHash = await resource.hash
             let resHashHex = resHash?.prefix(8).map { String(format: "%02x", $0) }.joined() ?? "nil"
@@ -516,6 +576,9 @@ extension LXMRouter {
     private func getOrEstablishLink(to destinationHash: Data, transport: ReticulumTransport) async throws -> Link {
         let destHex = destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
 
+        // An active link kept to fall back on while a better one is tried.
+        var slower: Link?
+
         // Check for existing delivery link
         if let link = deliveryLinks[destinationHash] {
             // Verify link is still active
@@ -525,7 +588,11 @@ extension LXMRouter {
                 // recorded from an earlier failure is stale. See `linkBackoff`.
                 linkBackoff.removeValue(forKey: destinationHash)
                 staleRouteWaits.removeValue(forKey: destinationHash)
-                return link
+                unansweredRoutes.removeValue(forKey: destinationHash)
+                guard await transport.hasFasterRoute(to: destinationHash, than: link) else { return link }
+                // Set up over Bluetooth, say, before Wi-Fi found the same phone.
+                routerLogger.info("A faster connection to \(destHex) is up; setting up a new link")
+                slower = link
             }
             // Remove stale link
             deliveryLinks.removeValue(forKey: destinationHash)
@@ -548,6 +615,8 @@ extension LXMRouter {
         // How far away the recipient is, for the establishment budget below.
         // One hop for a link to ourselves, which is as close as anything gets.
         var hopsToRecipient = 1
+        var routeInterface: String?
+        var routeEmitted: UInt64 = 0
         if let localDest = deliveryDestinations[destinationHash]?.0,
            let localIdentity = localDest.identity {
             recipientIdentity = localIdentity
@@ -560,6 +629,8 @@ extension LXMRouter {
                 throw LXMFError.destinationNotFound
             }
             hopsToRecipient = Int(pathEntry.hopCount)
+            routeInterface = pathEntry.interfaceId
+            routeEmitted = pathEntry.latestEmissionTimestamp
             do {
                 recipientIdentity = try Identity(publicKeyBytes: pathEntry.publicKeys)
             } catch {
@@ -629,8 +700,8 @@ extension LXMRouter {
         // being true when the budget became per-hop, and a field log that
         // misstates the number it is explaining is worse than one that says
         // nothing.
-        currentLinkWait = establishmentBudget
-        defer { currentLinkWait = nil }
+        linkWaits[destinationHash] = establishmentBudget
+        defer { linkWaits[destinationHash] = nil }
         do {
             try await waitForLinkActive(link, timeout: establishmentBudget)
         } catch {
@@ -643,25 +714,56 @@ extension LXMRouter {
             routerLogger.warning("Cleaning up stale pending link \(linkIdHex)")
             await transport.unregisterLink(linkId: linkId)
             deliveryLinks.removeValue(forKey: destinationHash)
+            if let slower, await slower.state == .active {
+                // The better route didn't answer. Drop it, so the next message
+                // doesn't wait on it too, and use the link that works.
+                if let routeInterface {
+                    _ = await transport.linkNeverAnswered(to: destinationHash, over: routeInterface, emitted: routeEmitted)
+                }
+                deliveryLinks[destinationHash] = slower
+                return slower
+            }
 
             // A link that never came up is the one signal a client gets that
             // its path is wrong. Python acts on it twice over: the transport
             // expires the path on a non-relaying node (`Transport.py:699-716`)
-            // and LXMF asks for a new one (`LXMRouter.py:2800-2802`). Here the
-            // first half lives in `cleanupLinks`, which only a relaying node's
-            // retransmission loop ever runs — so a client kept dialling a dead
+            // and LXMF asks for a new one (`LXMRouter.py:2800-2802`). This port's
+            // transport leaves the first half to whoever gave up on the link, so
+            // it has to happen here — without it a client kept dialling a dead
             // route until the attempts ran out.
             //
             // That was survivable while every launch began with an empty path
             // table. It is not with a restored one: a route remembered from
             // yesterday through a repeater that has since gone would be tried
             // eight times and never replaced.
-            if await !transport.transportEnabled {
-                await pathTable?.expirePath(destinationHash: destinationHash)
+            //
+            // With another connection up, the message gets one try over that
+            // before the mailbox (#380), and the request for its route is not
+            // held to the usual interval: the dead route may have been the
+            // answer to the last one.
+            //
+            // One try more when the peer itself has answered over a connection
+            // not tried yet. A server is often quicker to answer, with a route
+            // that is dead too, and the peer's answer comes in during that dial.
+            //
+            // With this the only connection, the one try more is for a route
+            // from a newer announce. The working one often follows the dead one
+            // by seconds, and used to find the message at the mailbox already.
+            var unanswered = unansweredRoutes[destinationHash] ?? UnansweredRoutes()
+            var retry = false
+            if let routeInterface {
+                let other = await transport.linkNeverAnswered(to: destinationHash, over: routeInterface, emitted: routeEmitted)
+                let first = unanswered.tried.isEmpty && staleRouteWaits[destinationHash] == nil
+                unanswered.tried.insert(routeInterface)
+                unanswered.emitted = max(unanswered.emitted, routeEmitted)
+                unanswered.nothingElseUp = !other
+                let next = other ? await pathTable?.lookup(destinationHash: destinationHash) : nil
+                retry = first || next.map { $0.hopCount <= 1 && !unanswered.tried.contains($0.interfaceId) } ?? false
             }
-            requestPath(destinationHash, automated: true)
+            requestPath(destinationHash, automated: !retry || unanswered.nothingElseUp)
             // So the delivery pass treats this as a wait, not an attempt.
             dialNeverConnected.insert(destinationHash)
+            unansweredRoutes[destinationHash] = retry ? unanswered : nil
             throw error
         }
 
@@ -670,6 +772,7 @@ extension LXMRouter {
         // message off for the rest of the window.
         linkBackoff.removeValue(forKey: destinationHash)
         staleRouteWaits.removeValue(forKey: destinationHash)
+        unansweredRoutes.removeValue(forKey: destinationHash)
 
         return link
     }
@@ -758,8 +861,8 @@ extension LXMRouter {
     }
     #endif
 
-    /// Record a message about to go as one link packet.
-    func registerAwaitingLinkProof(_ message: LXMessage, link: Link, proofHash: Data) -> UUID {
+    /// Record a message about to go as one packet.
+    func registerAwaitingLinkProof(_ message: LXMessage, link: Link?, proofHash: Data) -> UUID {
         let token = UUID()
         awaitingLinkProof[message.hash] = AwaitingLinkProof(message: message,
                                                             link: link,
@@ -768,13 +871,21 @@ extension LXMRouter {
         return token
     }
 
-    /// Start the clock on a link packet that has now left.
+    /// Start the clock on a packet that has now left.
     ///
     /// Nothing to time if its proof already arrived during the send.
-    func startLinkPacketTimer(for messageHash: Data, token: UUID, link: Link) async {
+    func startLinkPacketTimer(for messageHash: Data, token: UUID, link: Link?) async {
         guard awaitingLinkProof[messageHash]?.token == token else { return }
         awaitingLinkProof[messageHash]?.sentAt = Date()
-        let timeout = Self.linkPacketTimeout(rtt: await link.rtt)
+        let timeout: TimeInterval
+        if let link {
+            timeout = Self.linkPacketTimeout(rtt: await link.rtt)
+        } else if let peer = awaitingLinkProof[messageHash]?.message.destinationHash {
+            // Python `DELIVERY_RETRY_WAIT`, or a round trip if that is longer.
+            timeout = await attemptSchedule(towards: peer, pathRequest: false, floor: Self.DELIVERY_RETRY_WAIT).wait
+        } else {
+            return
+        }
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(timeout))
             await self?.linkPacketTimedOut(messageHash: messageHash, token: token)
@@ -798,7 +909,9 @@ extension LXMRouter {
 
         // Python's receipt is culled on timeout, so a proof arriving after this
         // point is ignored rather than raced against the resend.
-        await transport?.removeProofCallback(truncatedHash: waiting.proofHash)
+        // One sent without a link is still listened for: it has no link to tear
+        // down, and may have crossed a slow mesh.
+        if waiting.link != nil { await transport?.removeProofCallback(truncatedHash: waiting.proofHash) }
 
         // Only a message still sitting at "sent" is retried. Delivered means
         // the proof won the race; cancelled or failed means someone else has
@@ -819,16 +932,18 @@ extension LXMRouter {
         // the link since this packet left says it is alive, so then only the
         // message is retried.
         let heardSince: Bool
-        if let sentAt = waiting.sentAt, let lastIn = await waiting.link.lastInboundAt {
+        if let sentAt = waiting.sentAt, let lastIn = await waiting.link?.lastInboundAt {
             heardSince = lastIn > sentAt
         } else {
             heardSince = false
         }
-        if heardSince {
+        if waiting.link == nil {
+            routerLogger.warning("No delivery proof for \(hashHex, privacy: .public); retrying")
+        } else if heardSince {
             routerLogger.warning("No delivery proof for \(hashHex, privacy: .public), but its link is still carrying traffic; retrying the message on it")
         } else {
             routerLogger.warning("No delivery proof for \(hashHex, privacy: .public) and nothing heard on its link; tearing the link down and retrying")
-            await waiting.link.close()
+            await waiting.link?.close()
         }
 
         guard !isCancelled(messageHash) else { return }
@@ -871,6 +986,8 @@ extension LXMRouter {
     ///     addressed to the linkId; `transport.sendLinkData` routes
     ///     it to the link's pinned `attached_interface` per python
     ///     `Transport.outbound` (RNS/Transport.py:1122-1130).
+    ///   - signingKey: the link peer's signing key; a proof signed with any
+    ///     other key is ignored.
     ///   - messageHash: hash of the LXMessage; the proof callback
     ///     calls `handleDeliveryProofReceived(messageHash:)` with
     ///     this so the right outbound message advances to `.delivered`.
@@ -878,11 +995,13 @@ extension LXMRouter {
     ///     and send through.
     internal func sendLinkDataWithProofCallback(
         packet: Packet,
+        signingKey: Data,
         messageHash: Data,
         transport: ReticulumTransport
     ) async throws {
         let packetTruncatedHash = packet.getTruncatedHash()
-        await transport.registerProofCallback(truncatedHash: packetTruncatedHash) { [weak self] in
+        let expectedProof = ExpectedProof(packetHash: packet.getFullHash(), signingKey: signingKey)
+        await transport.registerProofCallback(expectedProof) { [weak self] in
             await self?.handleDeliveryProofReceived(messageHash: messageHash)
         }
         do {
@@ -891,6 +1010,26 @@ extension LXMRouter {
             await transport.removeProofCallback(truncatedHash: packetTruncatedHash)
             throw error
         }
+    }
+
+    /// End a transfer that would take long, once a faster connection to the same
+    /// person is up, so that it starts again there.
+    ///
+    /// A file sent while Hail was in the background goes over Bluetooth, at a few
+    /// kilobytes a second. Without this it stayed there for an hour with both
+    /// phones open again. It has to start over, since a link can't change
+    /// interface, so only a transfer with over 20 s left moves, and only once.
+    private func moveToFasterRoute(_ messageHash: Data, on link: Link, sent: Int, of total: Int, since started: Date) async -> Bool {
+        let elapsed = Date().timeIntervalSince(started)
+        guard elapsed > 5, sent < total,
+              sent == 0 || elapsed / Double(sent) * Double(total - sent) > 20,
+              movedTransfers[messageHash] == nil, let transport,
+              await transport.hasFasterRoute(to: await link.destinationHash, than: link) else { return false }
+        movedTransfers[messageHash] = true
+        routerLogger.info("Moving a transfer to a faster connection")
+        // Its resource fails with it, and the message goes back in the queue.
+        await link.close()
+        return true
     }
 
     /// Poll an outbound resource and report how far it has got.
@@ -943,6 +1082,7 @@ extension LXMRouter {
             var lastReported = -1
             var lastPolled = -1
             var quietPolls = 0
+            let started = Date()
             while !Task.isCancelled {
                 // The chain first, the head second.
                 //
@@ -985,6 +1125,9 @@ extension LXMRouter {
                 // right thing to end on.
                 let state = await resource.state
                 guard state == .transferring || state == .advertised || state == .awaitingProof else { return }
+
+                if state == .transferring, await self?.moveToFasterRoute(
+                    messageHash, on: link, sent: sent, of: total, since: started) == true { return }
 
                 if sent != lastPolled {
                     lastPolled = sent

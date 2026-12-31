@@ -51,6 +51,20 @@ public enum LXStamper {
     /// Python: WORKBLOCK_EXPAND_ROUNDS_PN = 1000
     public static let EXPAND_ROUNDS_PN = 1000
 
+    /// LXMF 1.3.2 generates every stamp on the non-expanded workblock (the
+    /// material itself) and accepts both. Older nodes accept only the
+    /// expanded one, so this port generates non-expanded only for a node
+    /// that announced 1.3.2 or later.
+    public static let EXPAND_ROUNDS_NONE = 0
+
+    /// Whether an LXMF version string is 1.3.2 or later.
+    public static func acceptsNonExpanded(version: String?) -> Bool {
+        guard let version else { return false }
+        let parts = version.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        let v = parts + Array(repeating: 0, count: max(0, 3 - parts.count))
+        return (v[0], v[1], v[2]) >= (1, 3, 2)
+    }
+
     /// Bytes per expansion round
     /// Python: each round generates 256 bytes
     public static let EXPAND_LENGTH = 256
@@ -109,6 +123,9 @@ public enum LXStamper {
     ///   - expandRounds: Number of HKDF expansion rounds (default: 3000, PN: 1000)
     /// - Returns: Workblock of size expandRounds x 256 bytes
     public static func stampWorkblock(material: Data, expandRounds: Int = EXPAND_ROUNDS) -> Data {
+        // Python returns the material itself for zero rounds: the
+        // "non-expanded" workblock every LXMF 1.3.2 stamp is generated on.
+        if expandRounds <= 0 { return material }
         var workblock = Data()
         workblock.reserveCapacity(expandRounds * EXPAND_LENGTH)
 
@@ -164,6 +181,28 @@ public enum LXStamper {
         return countLeadingZeroBits(hashData) >= cost
     }
 
+    /// `stamp_valid` for a fractional cost (LXMF 1.3 / RNS 1.6 fixed point:
+    /// `Stamps.target`). For a whole cost it accepts what the `Int` overload
+    /// accepts, except a digest of exactly 2^(256-cost), which Python accepts too.
+    public static func stampValid(stamp: Data, cost: Double, workblock: Data) -> Bool {
+        Stamps.isValid(stamp: stamp, cost: cost, workblock: workblock)
+    }
+
+    /// `stamp_value` as RNS 1.6 computes it: fractional, in 1/256 steps.
+    public static func fractionalStampValue(workblock: Data, stamp: Data) -> Double {
+        Stamps.value(workblock: workblock, stamp: stamp)
+    }
+
+    /// Whether a received stamp meets `cost` over `material` with either
+    /// workblock LXMF accepts since fbcb642 (post-1.3.0): the material itself
+    /// (non-expanded, checked first, as Python does) or the expanded one.
+    /// Senders, Python included, still generate against the expanded workblock.
+    public static func receivedStampValid(stamp: Data, cost: Double, material: Data,
+                                          expandRounds: Int = EXPAND_ROUNDS) -> Bool {
+        stampValid(stamp: stamp, cost: cost, workblock: material)
+            || stampValid(stamp: stamp, cost: cost, workblock: stampWorkblock(material: material, expandRounds: expandRounds))
+    }
+
     // MARK: - Stamp Generation
 
     /// Generate proof-of-work stamp asynchronously.
@@ -177,6 +216,12 @@ public enum LXStamper {
     ///   - expandRounds: Number of HKDF expansion rounds (default: 3000, PN: 1000)
     /// - Returns: Tuple of (stamp, rounds) where rounds is number of attempts
     public static func generateStamp(messageID: Data, cost: Int = DEFAULT_COST, expandRounds: Int = EXPAND_ROUNDS) async -> (stamp: Data?, rounds: Int) {
+        await generateStamp(messageID: messageID, cost: Double(cost), expandRounds: expandRounds)
+    }
+
+    /// Fractional-cost generation (a peer that announced e.g. 8.5). Searches
+    /// below `Stamps.target(cost:)`, the bound Python 1.3.0 validates against.
+    public static func generateStamp(messageID: Data, cost: Double, expandRounds: Int = EXPAND_ROUNDS) async -> (stamp: Data?, rounds: Int) {
         // Mirror python `job_linux`'s parallel design — race N workers,
         // first to find a valid stamp wins. See port-deviations.md for the
         // full justification + python ref site. Existing single-threaded
@@ -206,6 +251,7 @@ public enum LXStamper {
     ///   - cost: Required number of leading zero bits
     /// - Returns: Tuple of (stamp, rounds)
     public static func generateStampSync(workblock: Data, cost: Int) -> (stamp: Data, rounds: Int) {
+        let meets = targetCheck(cost: Double(cost))
         var rounds = 0
         var stamp = Data(count: Self.STAMP_SIZE)
 
@@ -224,8 +270,7 @@ public enum LXStamper {
             rounds += 1
 
             // Finalize a copy of the primed digest with the stamp suffix.
-            let hash = primed.finalize(suffix: stamp)
-            if countLeadingZeroBits(hash) >= cost {
+            if meets(primed.finalize(suffix: stamp)) {
                 return (stamp, rounds)
             }
         } while true
@@ -266,10 +311,16 @@ public enum LXStamper {
     /// see, which is the failure this whole file has been fixed for twice now.
     /// A stamp that was not computed is absent, not zero.
     public static func generateStampParallel(workblock: Data, cost: Int) async -> (stamp: Data?, rounds: Int) {
-        // 256 leading zero bits is the whole digest; nothing can exceed it.
-        guard cost < Self.STAMP_MAX_COST else {
+        await generateStampParallel(workblock: workblock, cost: Double(cost))
+    }
+
+    /// As above for a fractional cost. Refuses (nil) outside `0...Stamps.costCap`,
+    /// where Python's `generate_stamp` raises.
+    public static func generateStampParallel(workblock: Data, cost: Double) async -> (stamp: Data?, rounds: Int) {
+        guard cost >= 0, cost <= Stamps.costCap else {
             return (nil, 0)
         }
+        let meets = targetCheck(cost: cost)
         // Real threads, not tasks, and one core fewer than the device has.
         //
         // The workers were a task group, so they ran on the Swift cooperative
@@ -300,8 +351,7 @@ public enum LXStamper {
                                 _ = SecRandomCopyBytes(kSecRandomDefault, STAMP_SIZE, buf.baseAddress!)
                             }
                             localRounds += 1
-                            let hash = primed.finalize(suffix: stamp)
-                            if countLeadingZeroBits(hash) >= cost {
+                            if meets(primed.finalize(suffix: stamp)) {
                                 found.set(stamp: stamp)
                                 break
                             }
@@ -350,6 +400,18 @@ public enum LXStamper {
     }
 
     // MARK: - Helper Functions
+
+    /// `digest <= Stamps.target(cost:)`, big-endian, with the 40-byte target
+    /// precomputed. Cost 0 targets 2^256, which every digest is below.
+    private static func targetCheck(cost: Double) -> @Sendable (Data) -> Bool {
+        let target = Stamps.target(cost: cost)
+        if target[0..<8].contains(where: { $0 != 0 }) { return { _ in true } }
+        let low = Array(target[8...])
+        return { digest in
+            for (a, b) in zip(digest, low) where a != b { return a < b }
+            return true
+        }
+    }
 
     /// Count leading zero bits in data.
     ///

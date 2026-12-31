@@ -45,6 +45,9 @@ public actor I2PInterface: @preconcurrency NetworkInterface {
     public private(set) var bytesSent: UInt64 = 0
     public private(set) var bytesReceived: UInt64 = 0
 
+    /// How many streams this interface has carried. See `TCPInterface`.
+    public var connectionCount: Int { generation }
+
     /// Why the last attempt failed, as a sentence. Nil while connected.
     public private(set) var lastErrorDescription: String?
 

@@ -126,7 +126,7 @@ public enum SAMError: Error, Equatable, Sendable, LocalizedError {
         case .notSAM(let host, let port):
             return "\(host):\(port) answered, but not as an I2P router's SAM bridge. Check the port. SAM is usually 7656."
         case .versionUnsupported:
-            return "That I2P router is too old for Skywave. It needs SAM 3.1 or later."
+            return "That I2P router is too old for Hail. It needs SAM 3.1 or later."
         case .cantReachPeer:
             return "The I2P router found that node but couldn't reach it. It may be offline."
         case .peerNotFound:
@@ -138,12 +138,12 @@ public enum SAMError: Error, Equatable, Sendable, LocalizedError {
         case .duplicated:
             return "The I2P router says this address is already in use. Another app or device may be using it."
         case .invalidSession:
-            return "The I2P router dropped Skywave's session."
+            return "The I2P router dropped Hail's session."
         case .routerError(let message):
             return message.map { "The I2P router reported a problem: \($0)" }
                 ?? "The I2P router reported a problem and didn't say what."
         case .unknown(let result):
-            return "The I2P router answered with something Skywave doesn't understand (\(result))."
+            return "The I2P router answered with something Hail doesn't understand (\(result))."
         case .noAnswer:
             return "The I2P router stopped answering."
         case .closed:

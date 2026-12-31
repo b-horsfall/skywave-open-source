@@ -47,6 +47,10 @@ public actor LXMRouter {
     /// Time to wait after requesting path before next attempt
     public static let PATH_REQUEST_WAIT: TimeInterval = 15
 
+    /// How long a message that may use the mailbox waits for a newer route
+    /// when its dial went unanswered and nothing else is connected.
+    public static let NEWER_ROUTE_WAIT: TimeInterval = 5
+
     /// Floor on the wait between two delivery attempts. Python
     /// `LXMRouter.DELIVERY_RETRY_WAIT` (LXMRouter.py:34); here it is only the
     /// threshold above which a medium counts as slow in `scheduleAttempt`,
@@ -81,6 +85,16 @@ public actor LXMRouter {
     /// Set high (24h) to avoid prematurely failing messages on slow mesh networks.
     public static let MAX_OUTBOUND_AGE: TimeInterval = 86400  // 24 hours
 
+    /// The age limit this router applies, `MAX_OUTBOUND_AGE` unless a caller
+    /// shortened it. Skywave patch (Hail #193): lets a debug build reach
+    /// Not Delivered in minutes on a device instead of a day.
+    private(set) var maxOutboundAge: TimeInterval = MAX_OUTBOUND_AGE
+
+    /// Set the outbound age limit. Clamped to at least 30 s.
+    public func setMaxOutboundAge(_ seconds: TimeInterval) {
+        maxOutboundAge = max(30, seconds)
+    }
+
     // MARK: - Properties
 
     /// Local identity for signing outbound messages
@@ -114,10 +128,23 @@ public actor LXMRouter {
     private var reportedWaiting: Set<Data> = []
     public static let WAITING_FOR_CONNECTION = "waiting for a connection"
     public static let WAITING_FOR_ROUTE = "waiting for a route"
+    public static let HANDED_TO_PROPAGATION = "no direct route, handed to the propagation node"
     /// Reported when a message that was waiting is about to be tried.
     public static let ATTEMPT_STARTED = "attempt started"
     /// Ceiling on the doubling wait between path requests for one message.
     public static let MAX_PATH_REQUEST_WAIT: TimeInterval = 600
+    /// The last wait after an offer the recipient didn't answer, by message.
+    /// Kept while the message is out of the queue being offered again.
+    private(set) var offerWaits: [Data: TimeInterval] = [:]
+    /// How long a message handed to the mailbox after a failed direct try keeps
+    /// from going direct again, by message, doubling with each failure. Only a
+    /// mailbox with no path sends it back (#387). Kept while the message is out
+    /// of the queue being sent.
+    private(set) var directRests: [Data: (wait: TimeInterval, until: Date)] = [:]
+    public static let WAITING_FOR_ANSWER = "connected, but the other device isn't taking it yet"
+    /// Ceiling on that wait. Shorter than for a path: the recipient is there,
+    /// and may only need to open the app.
+    public static let MAX_OFFER_WAIT: TimeInterval = 300
 
     /// Tell the router whether anything is online to carry a message.
     public func setCarrierAvailable(_ available: Bool) {
@@ -132,10 +159,63 @@ public actor LXMRouter {
     public func connectionCameUp() {
         pathWaits.removeAll()
         for i in pendingOutbound.indices
-        where pendingOutbound[i].awaitingPath || staleRouteWaits[pendingOutbound[i].destinationHash] != nil {
+        where pendingOutbound[i].awaitingPath || staleRouteWaits[pendingOutbound[i].destinationHash] != nil
+            || refusedByConnection.contains(pendingOutbound[i].hash)
+            || offerWaits[pendingOutbound[i].hash] != nil {
             pendingOutbound[i].nextDeliveryAttempt = nil
         }
         staleRouteWaits.removeAll()
+        unansweredRoutes.removeAll()
+        linkBackoff.removeAll()
+        refusedByConnection.removeAll()
+        offerWaits.removeAll()
+        // One try over the new connection, and then the wait goes on growing:
+        // a nearby link that comes and goes would otherwise restart it for good.
+        for hash in directRests.keys { directRests[hash]?.until = .distantPast }
+    }
+
+    /// Something this router sent to `destination` arrived: it is reachable now.
+    /// Every message still queued to it is due at the next pass, and the
+    /// backoffs that held it are dropped.
+    func peerProvedReachable(_ destination: Data) {
+        linkBackoff.removeValue(forKey: destination)
+        staleRouteWaits.removeValue(forKey: destination)
+        unansweredRoutes.removeValue(forKey: destination)
+        var woke = false
+        for i in pendingOutbound.indices where pendingOutbound[i].destinationHash == destination {
+            pathWaits.removeValue(forKey: pendingOutbound[i].hash)
+            directRests.removeValue(forKey: pendingOutbound[i].hash)
+            if pendingOutbound[i].nextDeliveryAttempt != nil {
+                pendingOutbound[i].nextDeliveryAttempt = nil
+                woke = true
+            }
+        }
+        if woke { kickOutbound() }
+    }
+
+    /// Queue a stored outbound message again, unchanged: same hash, timestamp
+    /// and signed bytes, so a recipient that already took it drops the copy
+    /// (Python `lxmf_delivery` → `has_message`; here the duplicate check in
+    /// `lxmfDelivery`). Nothing new goes on the wire. Refused while it is still
+    /// queued or a transfer of it is under way. One waiting on a link proof may
+    /// go again, which is what Leave in Mailbox is for.
+    @discardableResult
+    public func resend(_ hash: Data, method: LXDeliveryMethod) async -> Bool {
+        guard !pendingOutbound.contains(where: { $0.hash == hash }),
+              !pendingResourceDeliveries.values.contains(hash),
+              !pendingPropagationSends.contains(hash),
+              var message = try? await database.getMessage(id: hash),
+              !message.incoming, message.state != .delivered else { return false }
+        cancelledHashes.removeAll { $0 == hash }
+        message.method = method
+        message.state = .outbound
+        message.deliveryAttempts = 0
+        message.nextDeliveryAttempt = nil
+        pendingOutbound.append(message)
+        try? await database.updateMessageState(id: hash, state: .outbound)
+        notifyUpdate(message)
+        kickOutbound()
+        return true
     }
 
     /// Stop pending messages from being sent: the next pass removes them
@@ -199,10 +279,8 @@ public actor LXMRouter {
 
     /// A copy taken before a send and written back after it carries the state
     /// from before the send; a cancel that landed meanwhile is put back.
-    private func reapplyCancel(_ i: Int) {
-        if pendingOutbound.indices.contains(i), isCancelled(pendingOutbound[i].hash) {
-            pendingOutbound[i].state = .cancelled
-        }
+    private func reapplyCancel(_ hash: Data) {
+        if isCancelled(hash) { pendingOutbound[hash: hash].state = .cancelled }
     }
 
     /// Why each pending message's last delivery attempt threw, by message hash.
@@ -246,6 +324,14 @@ public actor LXMRouter {
     /// Mirrored in memory, persisted to `delivered_transient_ids`.
     var deliveredTransientIDs: [Data: Date] = [:]
 
+    /// Incoming messages being written, by message hash. A second copy that
+    /// arrives meanwhile waits for the first one's answer.
+    private var inboundSaves: [Data: Task<Result<Void, Error>, Never>] = [:]
+
+    /// How many messages the last sync fetched and could not save. They were
+    /// not acknowledged, so they are still in the mailbox.
+    public internal(set) var lastSyncNotSaved = 0
+
     /// Remember a delivered id, in memory and on disk.
     ///
     /// The write is fired and not awaited: losing one row to a crash costs a
@@ -257,8 +343,30 @@ public actor LXMRouter {
         Task.detached { try? await database.recordDeliveredTransientID(id, at: when) }
     }
 
+    /// Mark a message as already here, because it came by another way than this
+    /// router. A later copy, from a mailbox or a resend, is then a duplicate.
+    /// Hail patch, for linked devices.
+    public func noteDelivered(_ messageHash: Data) {
+        rememberDelivered(messageHash)
+    }
+
+    /// Whether a sync tells the node to delete what this device has received.
+    /// Hail patch: a node deletes what one device acknowledges, for every
+    /// device that shares the address. So of a person's linked devices only one
+    /// empties the mailbox, and the rest read it and leave it as it was.
+    public private(set) var emptiesMailbox = true
+
+    public func setEmptiesMailbox(_ empties: Bool) {
+        emptiesMailbox = empties
+    }
+
+    /// Skywave patch: which custom types are signals rather than messages, and
+    /// the last few seen. See LXMRouter+Signals.
+    var signalPrefixes: [String] = []
+    var recentSignals: [Data] = []
+
     /// Cached stamp costs from announces: destination_hash -> (timestamp, cost)
-    public var outboundStampCosts: [Data: (Date, Int)] = [:]
+    public var outboundStampCosts: [Data: (Date, Double)] = [:]
 
     /// Where the learned costs are kept, beside the database and the ticket
     /// book. Nil for an in-memory router. Python keeps `outbound_stamp_costs`
@@ -275,17 +383,17 @@ public actor LXMRouter {
     static let STAMP_COST_REFRESH: TimeInterval = 24 * 60 * 60
 
     /// The learned costs as they are stored: hex destination -> [heard, cost].
-    static func loadStampCosts(from url: URL, now: Date = Date()) -> [Data: (Date, Int)] {
+    static func loadStampCosts(from url: URL, now: Date = Date()) -> [Data: (Date, Double)] {
         guard let data = try? Data(contentsOf: url),
               let stored = try? JSONDecoder().decode([String: [Double]].self, from: data) else { return [:] }
-        var costs: [Data: (Date, Int)] = [:]
+        var costs: [Data: (Date, Double)] = [:]
         for (hex, entry) in stored {
-            guard entry.count == 2, entry[0].isFinite, entry[1] >= 1, entry[1] < 255,
+            guard entry.count == 2, entry[0].isFinite, let cost = Self.acceptedStampCost(entry[1]),
                   hex.count == 32, let destination = TicketBook.bytes(hex) else { continue }
             let heard = Date(timeIntervalSince1970: entry[0])
             // Python `clean_outbound_stamp_costs`.
             guard now.timeIntervalSince(heard) < STAMP_COST_EXPIRY else { continue }
-            costs[destination] = (heard, Int(entry[1]))
+            costs[destination] = (heard, cost)
         }
         return trimmedStampCosts(costs, now: now)
     }
@@ -303,7 +411,7 @@ public actor LXMRouter {
     /// The costs with the expired ones gone (Python `clean_outbound_stamp_costs`,
     /// which runs only at load) and no more than the limit, most recently
     /// heard kept.
-    static func trimmedStampCosts(_ costs: [Data: (Date, Int)], now: Date = Date()) -> [Data: (Date, Int)] {
+    static func trimmedStampCosts(_ costs: [Data: (Date, Double)], now: Date = Date()) -> [Data: (Date, Double)] {
         var kept = costs.filter { now.timeIntervalSince($0.value.0) < STAMP_COST_EXPIRY }
         let over = kept.count - STAMP_COST_LIMIT
         if over > 0 {
@@ -340,7 +448,7 @@ public actor LXMRouter {
         var stored: [String: [Double]] = [:]
         for (destination, entry) in outboundStampCosts {
             stored[TicketBook.key(destination)] =
-                [entry.0.timeIntervalSince1970, Double(entry.1)]
+                [entry.0.timeIntervalSince1970, entry.1]
         }
         do {
             try JSONEncoder().encode(stored).write(to: url, options: .atomic)
@@ -359,6 +467,10 @@ public actor LXMRouter {
     /// default DELIVERY_LIMIT = 1000 (LXMRouter.py:64, :1600).
     public var deliveryPerTransferLimitKB = PropagationConstants.DEFAULT_PER_TRANSFER_LIMIT
 
+    /// What limits messages arriving over direct links. Read when a delivery
+    /// destination is registered. A variable only so a test can use its own.
+    var inboundTransferBudget = LXMRouter.sharedInboundTransferBudget
+
     /// Cross-actor setter for the two sync limits.
     public func setSyncLimits(maxMessages: Int?, transferLimitKB: Int) {
         syncMaxMessages = maxMessages.flatMap { $0 > 0 ? $0 : nil }
@@ -370,12 +482,16 @@ public actor LXMRouter {
     /// a test can hold a stamp in flight.
     var stampCostCeiling = LXStamper.MAX_UNATTENDED_COST
 
+    /// Messages as they were stamped for a mailbox, so a retry sends the same
+    /// copy. Newest last. See `sendPropagated`.
+    var mailboxCopies: [(hash: Data, cost: Double, nonExpanded: Bool, data: Data)] = []
+
     /// Proof of work in flight, so `shutdown` can stop it.
     private var stampTasks: [UUID: Task<(stamp: Data?, rounds: Int), Never>] = [:]
 
     /// Generate a stamp off this actor, stoppable by cancelling the caller or
     /// by `shutdown`. Python's equivalent is `LXStamper.cancel_work`.
-    func generateStamp(messageID: Data, cost: Int,
+    func generateStamp(messageID: Data, cost: Double,
                        expandRounds: Int = LXStamper.EXPAND_ROUNDS) async -> (stamp: Data?, rounds: Int) {
         guard !isShutdown else { return (nil, 0) }
         let id = UUID()
@@ -390,7 +506,7 @@ public actor LXMRouter {
     /// The cost a message to this destination would have to be paid for with
     /// work: the announced cost, unless a ticket from them stands in for it.
     /// Nil when nothing would be computed.
-    public func unpaidStampCost(for destination: Data) -> Int? {
+    public func unpaidStampCost(for destination: Data) -> Double? {
         guard let (_, cost) = outboundStampCosts[destination], cost > 0,
               tickets.outboundTicket(for: destination, now: Date().timeIntervalSince1970) == nil
         else { return nil }
@@ -418,8 +534,11 @@ public actor LXMRouter {
     var ticketCarriers: [(hash: Data, destination: Data)] = []
     static let MAX_TICKET_CARRIERS = 64
 
-    /// Reentrancy guard for processOutbound
-    public var processingOutbound: Bool = false
+    /// Whether anything queued is being tried now.
+    public var processingOutbound: Bool { activePasses > 0 }
+
+    /// Passes in progress. See `processOutbound`: each has its own recipients.
+    private var activePasses = 0
 
     /// The one scheduled re-arm of the outbound pump.
     ///
@@ -475,6 +594,23 @@ public actor LXMRouter {
     /// Cleared when a link to the peer comes up and when a connection does.
     var staleRouteWaits: [Data: TimeInterval] = [:]
 
+    /// Peers whose dial went unanswered. Their messages wait once for a route
+    /// that is worth another dial before they go to the mailbox (#380).
+    var unansweredRoutes: [Data: UnansweredRoutes] = [:]
+
+    /// The routes to one peer that were dialled and not answered.
+    struct UnansweredRoutes {
+        var tried: Set<String> = []
+        /// When the newest announce behind them was made, by the peer's clock.
+        var emitted: UInt64 = 0
+        /// No other interface was connected at the last dial.
+        var nothingElseUp = false
+    }
+
+    /// Messages whose last try was refused by the only connection up. The next
+    /// connection to come up makes them due.
+    private var refusedByConnection: Set<Data> = []
+
     /// When this router last asked the network for each destination, so its own
     /// retry machinery does not repeat a request that cannot have been answered
     /// yet. LXMF 1.2.0 `path_request_times` (LXMRouter.py:115, 1774-1787).
@@ -495,7 +631,12 @@ public actor LXMRouter {
     /// Active and pending links for direct delivery
     public var deliveryLinks: [Data: Link] = [:]
 
-    /// A message sent as a single link packet, waiting for its delivery proof.
+    /// Messages whose transfer was ended to start again on a faster connection,
+    /// true until it is back in the queue. Each moves only once.
+    var movedTransfers: [Data: Bool] = [:]
+
+    /// A message sent as a single packet, over a link or straight to its
+    /// recipient, waiting for its delivery proof.
     ///
     /// Python gets this for free: `LXMessage.send()` sets a timeout callback on
     /// the packet receipt (`LXMessage.py:483`), and the message object stays in
@@ -505,7 +646,8 @@ public actor LXMRouter {
     /// was sent (with its attempt count), the link, and the proof key.
     struct AwaitingLinkProof {
         let message: LXMessage
-        let link: Link
+        /// Nil when it did not go over one.
+        let link: Link?
         let proofHash: Data
         /// When the packet left. Anything the link carries after this is proof
         /// the link is alive, whatever became of this one packet's proof.
@@ -602,21 +744,60 @@ public actor LXMRouter {
         connectionCameUp()
     }
 
+    /// Whether a direct message falls back to the mailbox when it cannot be
+    /// delivered (Sideband's `try_propagation_on_fail`).
+    ///
+    /// `LXMessage.tryPropagationOnFail` lives in memory only and is not stored
+    /// with the message, so every queue restored at launch came back with it
+    /// false. iOS relaunches the app all the time, so a queued direct message
+    /// could in practice never fall back to the mailbox (#133). The router
+    /// holds the rule as well, and `handToPropagation` reads either.
+    public private(set) var propagationFallback = false
+
+    public func setPropagationFallback(_ enabled: Bool) {
+        propagationFallback = enabled
+        for i in pendingOutbound.indices where pendingOutbound[i].method == .direct {
+            pendingOutbound[i].tryPropagationOnFail = enabled
+        }
+    }
+
     /// Cross-actor setter for `propagationStampCost`. Same rationale as
     /// `setOutboundPropagationNode` — exposed so test harnesses can pin
     /// the stamp cost manually instead of waiting for it to be derived
     /// from the propagation node's announce app-data.
-    public func setPropagationStampCost(_ cost: Int) {
-        propagationStampCost = cost
+    public func setPropagationStampCost(_ cost: Double, nonExpanded: Bool = false) {
+        propagationStampCost = cost.isFinite ? Stamps.quantizeCost(min(max(cost, 0), Stamps.costCap)) : 0
+        propagationAcceptsNonExpanded = nonExpanded
     }
+
+    /// The selected node's per-message limit in bytes, from its announce. A
+    /// direct message bigger than this is never handed to the node: the node
+    /// would refuse it, and the retries would end in a failure that names
+    /// nothing. Nil when unknown, which hands everything over as before.
+    public var propagationPerMessageLimit: Int?
+
+    /// Cross-actor setter for `propagationPerMessageLimit`.
+    public func setPropagationPerMessageLimit(_ bytes: Int?) {
+        propagationPerMessageLimit = bytes.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    /// The selected node announced LXMF 1.3.2+, which accepts stamps on the
+    /// non-expanded workblock — the only kind practical at its 22.5 default.
+    public var propagationAcceptsNonExpanded = false
 
     /// Stamp cost required by the selected propagation node.
     /// Set when selecting a propagation node (from PropagationNodeInfo.stampCost).
     /// 0 = no stamp work required (any 32-byte stamp accepted).
-    public var propagationStampCost: Int = 0
+    public var propagationStampCost: Double = 0
 
     /// Current sync state for UI observation.
     public var syncState = PropagationTransferState()
+
+    /// Set while `collectMail(from:)` runs, so the delegate hears nothing.
+    var syncIsQuiet = false
+
+    /// What the last quiet sync collected.
+    var quietSyncNewMessages = 0
 
     /// Registered delivery destinations
     public var deliveryDestinations: [Data: (Destination, Int?)] = [:]
@@ -680,6 +861,23 @@ public actor LXMRouter {
         } catch {
             routerLogger.warning("Failed to load pending outbound: \(error). Starting with empty queue.")
             self.pendingOutbound = []
+        }
+
+        // And what left without its proof coming back before the app closed.
+        // The timer that would have sent it again went with the process. Same
+        // hash and bytes, so somebody who did get it drops the copy and
+        // confirms it. It gets at least one try, whatever it had used.
+        do {
+            for var message in try await database.loadUnprovenOutbound(
+                notBefore: Date().addingTimeInterval(-Self.MAX_OUTBOUND_AGE)) {
+                message.state = .outbound
+                message.deliveryAttempts = min(message.deliveryAttempts, Self.MAX_DELIVERY_ATTEMPTS - 1)
+                try await database.updateMessageState(id: message.hash, state: .outbound)
+                self.pendingOutbound.append(message)
+            }
+            self.pendingOutbound.sort { $0.timestamp < $1.timestamp }
+        } catch {
+            routerLogger.warning("Failed to load messages waiting for a proof: \(error)")
         }
 
         // Load failed outbound from database
@@ -793,6 +991,22 @@ public actor LXMRouter {
         identityCache[destHash] = identity
     }
 
+    /// The recipient's identity, if this router knows their keys at all.
+    ///
+    /// Python's `Identity.recall(hash)`: our own delivery destinations first,
+    /// then any destination heard announcing (whether or not its path has since
+    /// expired), then the identities registered from announces and earlier
+    /// sessions. Whether the recipient can be *reached* is a separate question,
+    /// answered by the path table; a message for the mailbox needs only this.
+    func recipientIdentity(for destinationHash: Data) async -> Identity? {
+        if let local = deliveryDestinations[destinationHash]?.0.identity { return local }
+        if let entry = await pathTable?.recall(destinationHash: destinationHash),
+           let identity = try? Identity(publicKeyBytes: entry.publicKeys) {
+            return identity
+        }
+        return identityCache[destinationHash]
+    }
+
     /// Recall an identity by its hash.
     ///
     /// - Parameter hash: Identity hash (16 bytes)
@@ -878,7 +1092,7 @@ public actor LXMRouter {
             // The cost is the peer's say-so, and each step doubles the work.
             // Above the ceiling the message fails here, with the number,
             // rather than running every core for as long as a stranger chose.
-            guard cost <= stampCostCeiling else {
+            guard cost <= Double(stampCostCeiling) else {
                 throw LXMFError.stampCostTooHigh(cost: cost, mailbox: false)
             }
             let hash = message.hash
@@ -951,6 +1165,8 @@ public actor LXMRouter {
     ///     `.propagated` for messages pulled from a propagation node). When nil,
     ///     the value defaulted by `LXMessage.unpackFromBytes` is preserved.
     /// - Returns: True if message was accepted, false if rejected (duplicate, invalid signature, etc.)
+    ///   or not saved. A caller that confirms what it received needs to tell
+    ///   those apart: see `receiveDelivery`.
     ///
     /// Reference: Python LXMRouter.lxmf_delivery() lines 1730-1815 (which takes a `method` kwarg
     /// and assigns `message.method = method` when provided).
@@ -960,6 +1176,77 @@ public actor LXMRouter {
         physicalStats: PhysicalStats? = nil,
         method: LXDeliveryMethod? = nil
     ) async -> Bool {
+        await receiveDelivery(data, physicalStats: physicalStats, method: method) == .accepted
+    }
+
+    /// What became of an incoming message.
+    enum InboundOutcome: Sendable {
+        /// Saved, and handed to the delegate.
+        case accepted
+        /// Already here.
+        case duplicate
+        /// Refused for good: malformed, badly signed, and so on.
+        case rejected
+        /// Good, but without the stamp this device insists on, so dropped.
+        /// Not confirmed: its sender would be shown Delivered.
+        case unstamped
+        /// Saved, or already here, and of no use to the app: see
+        /// `setTurnsAway`. Not confirmed, for the same reason.
+        case turnedAway
+        /// Good, and could not be saved just now. The only one that must not
+        /// be confirmed to whoever sent it.
+        case notSaved
+    }
+
+    /// Addresses the person has blocked. Their messages are still saved, so
+    /// that unblocking brings the conversation back whole, and are never
+    /// confirmed to them.
+    private var blockedSources: Set<Data> = []
+
+    public func setBlockedSources(_ sources: Set<Data>) { blockedSources = sources }
+
+    /// The app's own say on a good message: true for one it will not show,
+    /// whose sender is not to be told it was delivered.
+    private var turnsAway: (@Sendable (LXMessage) async -> Bool)?
+
+    /// Messages turned away, so that a repeat of one is not confirmed later,
+    /// when the app would take a new one. It is still not shown: the app gets
+    /// each message once. Oldest first.
+    private var turnedAway: [Data] = []
+
+    /// Set before the address is live, like the block list.
+    public func setTurnsAway(_ test: (@Sendable (LXMessage) async -> Bool)?) { turnsAway = test }
+
+    /// Ask the app about a message that is saved or already here. Only one that
+    /// came straight from its sender: a mailbox is always told.
+    private func outcome(_ outcome: InboundOutcome, for message: LXMessage) async -> InboundOutcome {
+        guard message.method == .direct || message.method == .opportunistic, let turnsAway else { return outcome }
+        if turnedAway.contains(message.hash) { return .turnedAway }
+        guard await turnsAway(message) else { return outcome }
+        turnedAway.append(message.hash)
+        if turnedAway.count > 500 { turnedAway.removeFirst() }
+        return .turnedAway
+    }
+
+    /// Whether to tell the sender of a message that arrived straight from them
+    /// that it was delivered.
+    ///
+    /// A mailbox is another matter: what it handed over is always
+    /// acknowledged, or it would offer the same message at every sync.
+    func confirms(_ outcome: InboundOutcome, of data: Data) -> Bool {
+        switch outcome {
+        case .notSaved, .unstamped, .turnedAway: return false
+        case .accepted, .duplicate, .rejected:
+            return !blockedSources.contains(Data(data.dropFirst(16).prefix(16)))
+        }
+    }
+
+    /// `lxmfDelivery`, saying why a message was not accepted.
+    func receiveDelivery(
+        _ data: Data,
+        physicalStats: PhysicalStats? = nil,
+        method: LXDeliveryMethod? = nil
+    ) async -> InboundOutcome {
         let dataHex = data.prefix(16).map { String(format: "%02x", $0) }.joined()
         routerLogger.info("Entry: \(data.count) bytes, prefix=\(dataHex), method=\(String(describing: method))")
 
@@ -968,7 +1255,7 @@ public actor LXMRouter {
             // LXMF format: [dest_hash 16B][src_hash 16B][signature 64B][payload...]
             guard data.count >= 32 else {
                 routerLogger.warning("REJECTED: too short (\(data.count) < 32)")
-                return false
+                return .rejected
             }
             let destinationHash = data.subdata(in: 0..<16)
             let sourceHash = data.subdata(in: 16..<32)
@@ -1010,7 +1297,7 @@ public actor LXMRouter {
                 && destinationHash != localDeliveryHash
                 && method != .propagated {
                 routerLogger.info("REJECTED: self-echo from \(srcHex) via \(String(describing: method))")
-                return false
+                return .rejected
             }
 
             // Look up source identity from cache for signature validation
@@ -1034,7 +1321,14 @@ public actor LXMRouter {
             // If source identity is unknown, accept but mark unverified
             if message.signatureValidated == false && message.unverifiedReason == .signatureInvalid {
                 routerLogger.warning("REJECTED: invalid signature from \(srcHex)")
-                return false
+                return .rejected
+            }
+
+            // A signal is not correspondence: it goes to the delegate and
+            // never reaches the inbox. Before the stamp check, because a stamp
+            // buys a place in the inbox. See LXMRouter+Signals.
+            if isSignal(message) {
+                return receiveSignal(message)
             }
 
             // Keep a ticket the sender included, but only from a message
@@ -1062,14 +1356,68 @@ public actor LXMRouter {
                 message.stampValid = valid
                 if !valid, enforceStamps, message.method != .paper {
                     routerLogger.notice("REJECTED: stamp below cost \(required) from \(srcHex)")
-                    return false
+                    return .unstamped
                 }
             }
 
             // Check duplicate (transient ID = message hash)
             if deliveredTransientIDs[message.hash] != nil {
                 routerLogger.info("REJECTED: duplicate hash=\(msgHashHex)")
-                return false
+                return await outcome(.duplicate, for: message)
+            }
+            // Or one being saved at this moment, which counts once it is.
+            if let saving = inboundSaves[message.hash] {
+                routerLogger.info("Another copy of \(msgHashHex) is being saved")
+                switch await saving.value {
+                case .success: return await outcome(.duplicate, for: message)
+                case .failure(let error): return LXMFDatabase.isRefusal(error) ? .rejected : .notSaved
+                }
+            }
+
+            // Apply physical stats if provided
+            if let stats = physicalStats {
+                message.rssi = stats.rssi
+                message.snr = stats.snr
+                message.q = stats.q
+                message.receivingInterface = stats.receivingInterface
+                message.hops = stats.hops
+            }
+
+            // Collected from a mailbox: name the one it came out of. Sync
+            // only ever talks to `outboundPropagationNode`.
+            if message.method == .propagated {
+                message.mailboxNode = outboundPropagationNode
+            }
+
+            // Mark as incoming
+            message.incoming = true
+
+            // Filed no later than it arrived, for the app as for the database.
+            // The packed bytes, and the hash over them, keep the sender's date.
+            message.timestamp = LXMessage.receivedDate(claimed: message.timestamp, at: Date())
+
+            // Store in database and await completion so message is persisted
+            // before the delegate callback triggers UI reload.
+            //
+            // A message that is not saved is not delivered: it is neither
+            // remembered nor handed on, and the caller must not confirm it, so
+            // that its sender tries again and its mailbox keeps it.
+            let toSave = message
+            let database = self.database
+            let saving = Task<Result<Void, Error>, Never> {
+                do { return .success(try await database.saveMessage(toSave)) } catch { return .failure(error) }
+            }
+            inboundSaves[message.hash] = saving
+            let saved = await saving.value
+            inboundSaves[message.hash] = nil
+            if case .failure(let error) = saved {
+                let refused = LXMFDatabase.isRefusal(error)
+                routerLogger.error("Failed to save \(msgHashHex) (\(refused ? "refused" : "will be sent again")): \(error)")
+                guard !refused else { return .rejected }
+                if let wrapper = delegateWrapper, let delegate = wrapper.delegate {
+                    Task { @MainActor in delegate.router(self, didFailToSave: toSave, error: error) }
+                }
+                return .notSaved
             }
 
             // Add to duplicate cache with current timestamp. The key is
@@ -1080,24 +1428,8 @@ public actor LXMRouter {
             // Clean expired entries from duplicate cache
             cleanDuplicateCache()
 
-            // Apply physical stats if provided
-            if let stats = physicalStats {
-                message.rssi = stats.rssi
-                message.snr = stats.snr
-                message.q = stats.q
-                message.receivingInterface = stats.receivingInterface
-            }
-
-            // Mark as incoming
-            message.incoming = true
-
-            // Store in database and await completion so message is persisted
-            // before the delegate callback triggers UI reload.
-            do {
-                try await database.saveMessage(message)
-            } catch {
-                routerLogger.error("Failed to persist message: \(error)")
-            }
+            // Before the app has it, so that both go by the same member list.
+            let result = await outcome(.accepted, for: message)
 
             // Invoke delegate callback on main actor
             let hasDelegate = delegateWrapper?.delegate != nil
@@ -1108,13 +1440,13 @@ public actor LXMRouter {
                 }
             }
 
-            return true
+            return result
 
         } catch {
             // Invalid message format, signature failed, etc.
             // Python silently drops malformed messages
             routerLogger.error("REJECTED: unpack/validation error: \(error)")
-            return false
+            return .rejected
         }
     }
 
@@ -1140,14 +1472,14 @@ public actor LXMRouter {
     /// Kicks dropped over the whole life of this router.
     private var processingSkipsTotal: Int = 0
 
-    /// The link-establishment budget currently being waited on, in seconds, or
-    /// nil when the pump is not inside a link wait.
+    /// The link-establishment budgets being waited on now, in seconds, by
+    /// recipient.
     ///
     /// Set by `getOrEstablishLink` from
     /// `LXMFConstants.linkEstablishmentTimeout(hops:)`, so anything reporting on
     /// a stalled pump can say the number actually being waited on rather than a
     /// constant it remembers.
-    var currentLinkWait: TimeInterval?
+    var linkWaits: [Data: TimeInterval] = [:]
 
     /// What the outbound pump is doing, for anything that needs to explain a
     /// queue that is not moving.
@@ -1174,7 +1506,7 @@ public actor LXMRouter {
         /// Kicks dropped over the whole life of this router, for the rare reader
         /// that genuinely wants the tally.
         public let skippedKicksTotal: Int
-        /// The link-establishment budget being waited on right now, in seconds,
+        /// The longest link-establishment budget being waited on now, in seconds,
         /// or nil when the pump is not waiting on a link.
         ///
         /// The budget is per-hop — `PER_HOP_TIMEOUT + PER_HOP_TIMEOUT * hops`,
@@ -1198,619 +1530,79 @@ public actor LXMRouter {
             queued: pendingOutbound.count,
             skippedKicks: window,
             skippedKicksTotal: processingSkipsTotal,
-            waitingOnLinkFor: currentLinkWait)
+            waitingOnLinkFor: linkWaits.values.max())
     }
 
+    /// The most recipients tried at the same time.
+    ///
+    /// Python opens a link per recipient and waits for none of them. A few at
+    /// once is enough that somebody who does not answer holds up nobody else,
+    /// without filling a slow radio with everybody's link requests together.
+    static let MAX_PARALLEL_PEERS = 4
+
+    /// Recipients being tried now. Their messages belong to that pass until it
+    /// is done with them: this is what keeps a conversation in order, and what
+    /// makes it safe for another pass to run beside it.
+    private var busyPeers: Set<Data> = []
+
+    /// The mailbox takes one message at a time: it names no message when it
+    /// refuses one, so only one may be waiting on its answer.
+    private var mailboxBusy = false
+
+    /// Try every message that is due, and return when each has been tried.
+    ///
+    /// Messages to one person go one after another. Different people are tried
+    /// side by side, `MAX_PARALLEL_PEERS` at most, and another pass may start
+    /// meanwhile for anyone not already being tried: so a message written while
+    /// this one waits on somebody who does not answer still leaves at once.
     public func processOutbound() async {
         // Don't process if shutdown
         guard !isShutdown else {
             return
         }
 
-        // Guard against reentrant calls
-        guard !processingOutbound else {
-            // Silent until now, and that silence is the problem.
-            //
-            // This loop is single-flight and serial, and one message can hold it
-            // for a whole link-establishment budget inside `waitForLinkActive` —
-            // `PER_HOP_TIMEOUT + PER_HOP_TIMEOUT * hops`, so 12 s for a peer one
-            // hop away. With several queued messages to peers that are not
-            // answering, a single pass takes as long as the sum of those waits,
-            // and every kick that lands in that window — the re-arm, each new
-            // send, the resource-failure retry — returns right here without a
-            // trace. From outside it is indistinguishable from a dead pump,
-            // which is exactly how a device log read for eight minutes with
-            // nothing moving.
-            //
-            // Recording when it started lets the app say "the queue is busy, and
-            // has been for N seconds" instead of nothing at all.
-            //
-            // Note that a skipped kick is not by itself bad news. Now that the
-            // re-arm is a single handle, a kick arriving mid-pass is the normal,
-            // healthy outcome of sending while the pump is working — the message
-            // is already in `pendingOutbound` and the current or next pass will
-            // see it. Only a window that keeps filling while `runningFor` climbs
-            // is a stall, which is why the exposed count is a window and not a
-            // lifetime tally.
-            processingSkipsSinceRead += 1
-            processingSkipsTotal += 1
-            return
-        }
-        processingOutbound = true
-        processingStartedAt = Date()
-        defer {
-            processingOutbound = false
-            processingStartedAt = nil
+        var waiting: [(peer: Data, hashes: [Data])] = []
+        var position: [Data: Int] = [:]
+        for message in pendingOutbound where !busyPeers.contains(message.destinationHash) && mayBeDue(message) {
+            if let at = position[message.destinationHash] {
+                waiting[at].hashes.append(message.hash)
+            } else {
+                position[message.destinationHash] = waiting.count
+                waiting.append((message.destinationHash, [message.hash]))
+            }
         }
 
-        // What each queued message looked like before this pass, so the persist
-        // at the end can write only what actually moved.
-        //
-        // Keyed by hash, not index, because indices shift when messages are
-        // removed. Only `state` and `deliveryAttempts` are recorded: they are
-        // the only two fields of a pending message that `MessageRecord` has
-        // columns for. `nextDeliveryAttempt` is memory-only — there is no
-        // column — so a pass that does nothing but push backoffs forward has
-        // nothing to write at all, and that is the exact shape of the stuck
-        // queue this was costing the most on.
-        var stateBeforePass: [Data: (LXMessageState, Int)] = [:]
-        stateBeforePass.reserveCapacity(pendingOutbound.count)
-        for message in pendingOutbound {
-            stateBeforePass[message.hash] = (message.state, message.deliveryAttempts)
-        }
+        if activePasses == 0 { processingStartedAt = Date() }
+        activePasses += 1
 
-        // Track indices to remove (use index-based access so struct mutations persist)
-        var indicesToRemove: IndexSet = []
+        // Armed before the work as well as after it: what falls due while this
+        // pass waits on somebody is not held up by them.
+        scheduleNextPass()
 
-        // Destinations whose link establishment already failed on this pass.
-        //
-        // Python stores one link per destination — `self.direct_links[hash] =
-        // RNS.Link(...)` at LXMRouter.py:2832 — so N messages to one peer share
-        // a single attempt, and a pass costs one establishment per *peer*. This
-        // port removes the link on failure (LXMRouter+Delivery.swift's
-        // `deliveryLinks.removeValue` in the waitForLinkActive catch), so every
-        // message to that peer starts a fresh one and pays the full timeout
-        // again. Six queued messages to one unreachable peer meant six waits in
-        // a single serial pass — three minutes of a single-flight loop, during
-        // which every kick returned at the reentrancy guard with no trace.
-        //
-        // Remembering the failure for the rest of the pass restores Python's
-        // cost: one establishment per peer, not per message. It is not the
-        // whole of Python's design — that never waits inline at all, which is a
-        // larger change — but it removes the multiplication, which is the part
-        // that turned one sleeping peer into a frozen outbox.
-        var linkFailedThisPass: Set<Data> = []
-
-        for i in pendingOutbound.indices {
-            // Check if message already delivered
-            if pendingOutbound[i].state == .delivered {
-                indicesToRemove.insert(i)
-                continue
-            }
-
-            // Check if message cancelled
-            if pendingOutbound[i].state == .cancelled {
-                indicesToRemove.insert(i)
-                notifyFailure(pendingOutbound[i], reason: .invalidStateTransition(from: .outbound, to: .cancelled))
-                continue
-            }
-
-            // Check if message rejected (terminal — mirrors python
-            // LXMRouter.py:2552-2556: `state == REJECTED` removes
-            // from `pending_outbound` and fires the failed callback).
-            // The most common source is
-            // `handlePropagationSignalingPacket` setting `.rejected`
-            // on an ERROR_INVALID_STAMP from the propagation node;
-            // `handleOutboundResourceFailed` also sets `.rejected`
-            // on a DIRECT-path resource REJECTED conclusion
-            // (LXMessage.py:597). Without this guard the rejected
-            // message would fall into the per-method `switch` below
-            // and burn the retry budget on a known-terminal message.
-            //
-            // notifyFailure is intentionally NOT called here: the
-            // signal handler / resource handler that set `.rejected`
-            // is responsible for delegate notification (it has the
-            // failure reason context — stampValidationFailed vs
-            // resource REJECTED — that `processOutbound` does not).
-            if pendingOutbound[i].state == .rejected {
-                indicesToRemove.insert(i)
-                continue
-            }
-
-            // Check if message has been pending too long (prevents crash loops from stuck messages)
-            let messageAge = Date().timeIntervalSince1970 - pendingOutbound[i].timestamp
-            if messageAge > Self.MAX_OUTBOUND_AGE {
-                pendingOutbound[i].state = .failed
-                let expiredMsg = pendingOutbound[i]
-                indicesToRemove.insert(i)
-                failedOutbound.append(expiredMsg)
-                Task.detached { [database] in
-                    try? await database.updateMessageState(id: expiredMsg.hash, state: .failed)
+        await withTaskGroup(of: Void.self) { group in
+            var running = 0
+            while true {
+                while busyPeers.count < Self.MAX_PARALLEL_PEERS,
+                      let next = waiting.firstIndex(where: { lane in
+                          !busyPeers.contains(lane.peer) && !(mailboxBusy && usesMailbox(lane.hashes))
+                      }) {
+                    let lane = waiting.remove(at: next)
+                    let mailbox = usesMailbox(lane.hashes)
+                    busyPeers.insert(lane.peer)
+                    if mailbox { mailboxBusy = true }
+                    running += 1
+                    group.addTask { await self.work(through: lane.hashes, to: lane.peer, mailbox: mailbox) }
                 }
-                let destHex = expiredMsg.destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-                routerLogger.warning("Message expired (age=\(Int(messageAge))s): dest=\(destHex)")
-                notifyFailure(expiredMsg, reason: .maxAttemptsExceeded)
-                continue
-            }
-
-            // Check if max delivery attempts exceeded
-            if pendingOutbound[i].deliveryAttempts >= attemptLimit(pendingOutbound[i]) {
-                pendingOutbound[i].state = .failed
-                let failedMsg = pendingOutbound[i]
-                indicesToRemove.insert(i)
-                failedOutbound.append(failedMsg)
-
-                // Update database
-                Task.detached { [database] in
-                    try? await database.updateMessageState(id: failedMsg.hash, state: .failed)
-                }
-
-                // Notify delegate with the error that actually burned the
-                // budget, falling back to the generic reason when the last
-                // throw was not an LXMFError (or when the message aged out
-                // without ever being attempted).
-                notifyFailure(failedMsg, reason: lastDeliveryError[failedMsg.hash] ?? .maxAttemptsExceeded)
-                lastDeliveryError.removeValue(forKey: failedMsg.hash)
-                continue
-            }
-
-            // Nothing to carry it is not an attempt. The message stays pending.
-            if !carrierAvailable {
-                if carrierWaitReported.insert(pendingOutbound[i].hash).inserted {
-                    reportedWaiting.insert(pendingOutbound[i].hash)
-                    notifyDeferred(pendingOutbound[i], attempt: pendingOutbound[i].deliveryAttempts,
-                                   retryIn: Self.PROCESSING_INTERVAL, reason: Self.WAITING_FOR_CONNECTION)
-                }
-                continue
-            }
-
-            // Check if should attempt delivery now
-            let destHex = pendingOutbound[i].destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-            let shouldAttempt = await shouldAttemptDelivery(pendingOutbound[i])
-            if !shouldAttempt {
-                continue
-            }
-
-            // An attempt that never reached the network is not an attempt. With
-            // no path, ask for one and look again later, doubling the wait so a
-            // slow link is not asked every few seconds for a day. A path
-            // arriving ends the wait early (`shouldAttemptDelivery`).
-            //
-            // An opportunistic message keeps its pathless tries first, counted
-            // as they always were; this takes over at the pass where the
-            // opportunistic branch below would have asked for the path.
-            //
-            // A message for the mailbox needs a path to the propagation node,
-            // not to its recipient, and waits for that the same way. With no
-            // node set it goes on to the propagated branch, which waits for one.
-            let hash = pendingOutbound[i].hash
-            let pathlessTry = pendingOutbound[i].method == .opportunistic
-                && pendingOutbound[i].deliveryAttempts + 1 < Self.MAX_PATHLESS_TRIES
-            let pathTarget = pendingOutbound[i].method == .propagated
-                ? outboundPropagationNode : pendingOutbound[i].destinationHash
-            if let pathTarget, !pathlessTry, await !hasPath(pathTarget) {
-                let wait = min(pathWaits[hash].map { $0 * 2 } ?? Self.PATH_REQUEST_WAIT, Self.MAX_PATH_REQUEST_WAIT)
-                pathWaits[hash] = wait
-                requestPath(pathTarget, automated: true)
-                pendingOutbound[i].nextDeliveryAttempt = Date().addingTimeInterval(wait)
-                pendingOutbound[i].awaitingPath = true
-                reportedWaiting.insert(hash)
-                notifyDeferred(pendingOutbound[i], attempt: pendingOutbound[i].deliveryAttempts,
-                               retryIn: wait, reason: Self.WAITING_FOR_ROUTE)
-                continue
-            }
-            pathWaits[hash] = nil
-            if reportedWaiting.remove(hash) != nil {
-                notifyDeferred(pendingOutbound[i], attempt: pendingOutbound[i].deliveryAttempts,
-                               retryIn: 0, reason: Self.ATTEMPT_STARTED)
-            }
-
-            // Increment delivery attempts
-            pendingOutbound[i].deliveryAttempts += 1
-            pendingOutbound[i].awaitingPath = false
-
-            // Attempt delivery based on method
-            do {
-                switch pendingOutbound[i].method {
-                case .opportunistic:
-                    // Opportunistic delivery: single packet via transport
-                    let destHashHex = pendingOutbound[i].destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-                    routerLogger.info("Processing opportunistic to \(destHashHex), attempts=\(self.pendingOutbound[i].deliveryAttempts)")
-
-                    // Check if we need path and don't have one
-                    let hasPathForOpp = await hasPath(pendingOutbound[i].destinationHash)
-
-                    if pendingOutbound[i].deliveryAttempts >= Self.MAX_PATHLESS_TRIES, !hasPathForOpp {
-                        // Request path and wait
-                        requestPath(pendingOutbound[i].destinationHash, automated: true)
-                        _ = await scheduleAttempt(at: i, towards: pendingOutbound[i].destinationHash, pathRequest: true)
-                    } else {
-                        // Attempt send (copy out for inout async call, then write back)
-                        routerLogger.debug("Calling sendOpportunistic for \(destHashHex)")
-                        var msg = pendingOutbound[i]
-                        try await sendOpportunistic(&msg)
-                        pendingOutbound[i] = msg
-                        reapplyCancel(i)
-                        routerLogger.info("sendOpportunistic completed for \(destHashHex)")
-                        indicesToRemove.insert(i)
-
-                        // Update database
-                        let sentMsg = pendingOutbound[i]
-                        if !isCancelled(sentMsg.hash) { Task.detached { [database] in
-                            try? await database.updateMessageState(id: sentMsg.hash, state: .sent)
-                        } }
-                    }
-
-                case .direct:
-                    // Direct delivery: over link
-                    let destHashHex = pendingOutbound[i].destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-                    let hasPathToRecipient = await hasPath(pendingOutbound[i].destinationHash)
-                    let attempt = pendingOutbound[i].deliveryAttempts
-                    routerLogger.info("Direct delivery: dest=\(destHashHex), hasPath=\(hasPathToRecipient), attempt=\(attempt)")
-                    routerLogger.debug("Checking path to \(destHashHex), hasPath=\(hasPathToRecipient)")
-                    let peer = pendingOutbound[i].destinationHash
-                    let backedOff = linkBackoff[peer].map { Date() < $0 } ?? false
-                    if linkFailedThisPass.contains(peer) || backedOff {
-                        // A link attempt to this peer already failed — either a
-                        // sibling message paid the establishment timeout earlier
-                        // in this pass, or one did within the last
-                        // `PATH_REQUEST_WAIT` seconds in an earlier pass.
-                        // Charging this message for the same answer is the
-                        // multiplication the in-pass set was added to remove;
-                        // `linkBackoff` carries that fact across the one-second
-                        // gap between passes, where it used to be forgotten.
-                        //
-                        // The attempt increment is undone: the budget exists to
-                        // count tries against the network, and this message
-                        // never reached it. So this can delay an attempt but can
-                        // never fail a message.
-                        pendingOutbound[i].deliveryAttempts -= 1
-                        pendingOutbound[i].nextDeliveryAttempt =
-                            Date().addingTimeInterval(Self.PATH_REQUEST_WAIT)
-                        notifyDeferred(pendingOutbound[i],
-                                       attempt: pendingOutbound[i].deliveryAttempts,
-                                       retryIn: Self.PATH_REQUEST_WAIT,
-                                       reason: linkFailedThisPass.contains(peer)
-                                           ? "link to this peer already failed on this pass"
-                                           : "link to this peer failed moments ago")
-                    } else if hasPathToRecipient {
-                        // Attempt link-based send (copy out for inout async call)
-                        routerLogger.info("Starting sendDirect to \(destHashHex)")
-                        var msg = pendingOutbound[i]
-                        do {
-                            try await sendDirect(&msg)
-                        } catch {
-                            // Record before rethrowing, so the siblings behind
-                            // this one in the same pass are spared the wait —
-                            // and so is anything queued to this peer before the
-                            // backoff expires. `getOrEstablishLink` clears the
-                            // backoff the moment a link to this peer does come
-                            // up, so a peer that wakes is not held off.
-                            //
-                            // Both records are set on any `sendDirect` throw,
-                            // not only an establishment timeout, which is the
-                            // predicate the in-pass set already used. A throw
-                            // from packing or encryption is not evidence about
-                            // the peer, but the cost of treating it as such is
-                            // one deferral that spends no attempt budget.
-                            // Cancelled once the link was up: that says nothing
-                            // about the peer, so it is not recorded as a link failure.
-                            if isCancelled(msg.hash) {
-                                pendingOutbound[i] = msg
-                                reapplyCancel(i)
-                                throw error
-                            }
-                            linkFailedThisPass.insert(pendingOutbound[i].destinationHash)
-                            linkBackoff[pendingOutbound[i].destinationHash] =
-                                Date().addingTimeInterval(Self.PATH_REQUEST_WAIT)
-                            pendingOutbound[i] = msg
-                            reapplyCancel(i)
-                            throw error
-                        }
-                        pendingOutbound[i] = msg
-                        reapplyCancel(i)
-                        routerLogger.info("sendDirect completed to \(destHashHex)")
-                        indicesToRemove.insert(i)
-
-                        // DB persistence policy mirrors the PROPAGATED
-                        // branch's two-path treatment. Greptile flagged
-                        // (PR #7 round 5) that the previous unconditional
-                        // `Task.detached { .sent }` here left a large
-                        // DIRECT resource transfer with the DB at `.sent`
-                        // immediately after `sendDirect` returned — even
-                        // though the resource was still in flight. A
-                        // crash before RESOURCE_PRF arrived would leave
-                        // the message "sent" on disk with no
-                        // re-enqueue, and the recipient would never get
-                        // it.
-                        //
-                        // Now branched the same way as PROPAGATED
-                        // (LXMRouter.swift:805-842):
-                        //   - sendDirect's small-packet path returns
-                        //     with state=.sent; persist `.sent` via
-                        //     `updateMessageState` (state-column only).
-                        //   - sendDirect's resource path returns with
-                        //     state=.sending; persist `.outbound` via
-                        //     full-record `saveMessage` so
-                        //     `deliveryAttempts` is carried into the DB
-                        //     and a crash between here and the
-                        //     resource callback re-enqueues the
-                        //     message at the right attempt count.
-                        // Both writes are awaited inside the actor so
-                        // the callback writes (`.delivered` for
-                        // success, `.outbound` again for re-enqueue,
-                        // `.rejected`/`.cancelled` for terminals) are
-                        // strictly serialized after this one. Without
-                        // the await, a fast RESOURCE_PRF could land
-                        // its `.delivered` write before this
-                        // `.outbound` write and get clobbered.
-                        let snapshot = pendingOutbound[i]
-                        if snapshot.state == .sending {
-                            var outboundSnapshot = snapshot
-                            outboundSnapshot.state = .outbound
-                            if !isCancelled(snapshot.hash) { try? await database.saveMessage(outboundSnapshot) }
-                        } else {
-                            if !isCancelled(snapshot.hash) { try? await database.updateMessageState(id: snapshot.hash, state: snapshot.state) }
-                        }
-                    } else {
-                        // Need path first
-                        routerLogger.notice("No path to \(destHashHex), requesting path")
-                        requestPath(pendingOutbound[i].destinationHash, automated: true)
-                        let wait = await scheduleAttempt(at: i, towards: pendingOutbound[i].destinationHash, pathRequest: true)
-                        notifyDeferred(pendingOutbound[i],
-                                       attempt: pendingOutbound[i].deliveryAttempts,
-                                       retryIn: wait,
-                                       reason: "no path yet — path requested")
-                    }
-
-                case .propagated:
-                    let destHashHex = pendingOutbound[i].destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-
-                    guard let nodeHash = outboundPropagationNode else {
-                        // Propagation node not yet configured - don't count as attempt, retry soon
-                        //
-                        // Note this is the one path that does NOT age out: the
-                        // undo means the budget never advances, so a message
-                        // here retries every three seconds indefinitely. That is
-                        // deliberate — the node is expected to arrive — but it
-                        // is exactly the shape that looks like a hang from
-                        // outside, so it is reported like every other deferral.
-                        pendingOutbound[i].deliveryAttempts -= 1  // Undo increment
-                        pendingOutbound[i].nextDeliveryAttempt = Date().addingTimeInterval(3)
-                        notifyDeferred(pendingOutbound[i],
-                                       attempt: pendingOutbound[i].deliveryAttempts,
-                                       retryIn: 3,
-                                       reason: "waiting for a propagation node to be set")
-                        break
-                    }
-
-                    let hasPathToNode = await hasPath(nodeHash)
-
-                    if hasPathToNode {
-                        var msg = pendingOutbound[i]
-                        try await sendPropagated(&msg)
-                        pendingOutbound[i] = msg
-                        reapplyCancel(i)
-                        indicesToRemove.insert(i)
-
-                        // Mirror python LXMRouter.py:2675-2728 +
-                        // LXMessage.send() (LXMessage.py:498-512):
-                        // PROPAGATED+RESOURCE leaves message.state =
-                        // .sending in memory until the resource-
-                        // completion callback (handlePropagationAccepted
-                        // / handleOutboundResourceFailed) fires when
-                        // RESOURCE_PRF or a resource-conclusion is
-                        // received. Persisting `.sent` unconditionally
-                        // here would lie to consumers (background
-                        // fetch, app re-launch) about a message whose
-                        // upload may still fail — they would skip the
-                        // retry and the message would be silently
-                        // stuck.
-                        //
-                        // The small-packet branch of sendPropagated
-                        // (LXMRouter+Propagation.swift:202-207) DOES
-                        // await proof inline before returning and
-                        // sets message.state = .sent there, so only
-                        // for the resource path is the in-memory
-                        // state still .sending at this point.
-                        //
-                        // DB-persistence policy for the resource path:
-                        // we deliberately do NOT persist `.sending` to
-                        // the DB. `loadPendingOutbound()` filters
-                        // strictly on `state == .outbound`
-                        // (LXMFDatabase.swift:459-468), so a `.sending`
-                        // row is invisible to the restart queue and a
-                        // crash during the in-flight window (this
-                        // detached write → resource callback) would
-                        // permanently strand the message.
-                        //
-                        // Instead we persist a full message record
-                        // with state `.outbound` (safe fallback —
-                        // restart-recoverable) and the CURRENT
-                        // `deliveryAttempts` count. The in-flight
-                        // callbacks (handlePropagationAccepted,
-                        // handleOutboundResourceFailed) overwrite this
-                        // with the real terminal state when they fire.
-                        // Using `saveMessage` (full record) rather
-                        // than `updateMessageState` (state column
-                        // only) is load-bearing — without persisting
-                        // `deliveryAttempts`, a resource-failure
-                        // re-enqueue via `handleOutboundResourceFailed`
-                        // would reload `deliveryAttempts = 0` from the
-                        // DB and effectively grant unlimited retries,
-                        // bypassing `MAX_DELIVERY_ATTEMPTS`.
-                        // ORDERING NOTE — awaited (not detached) on
-                        // purpose. The matching `.sent` write in
-                        // `handlePropagationAccepted` is also awaited
-                        // inside the actor, so the two are serialized
-                        // by the actor's mailbox: this `.outbound`
-                        // write completes before `handlePropagationAccepted`
-                        // can run, so a fast RESOURCE_PRF can NEVER
-                        // observe its `.sent` write being clobbered
-                        // by a late-landing `.outbound` write. If
-                        // either of these is changed back to
-                        // `Task.detached`, the race greptile flagged
-                        // (4/5 round, PR #7) returns:
-                        //
-                        //   T0: processOutbound detaches `.outbound`
-                        //   T1: sendPropagated returns
-                        //   T2: RESOURCE_PRF arrives (fast network)
-                        //   T3: handlePropagationAccepted detaches `.sent`
-                        //   T4: global executor runs `.sent` before
-                        //       `.outbound` (no order guarantee)
-                        //   T5: next launch: `.outbound` row → re-send
-                        //       of an already-propagated message.
-                        //
-                        // The DB write is cheap (single-row UPDATE on
-                        // GRDB's serial write pool) and the actor
-                        // suspension during this `await` is bounded —
-                        // any queued mailbox work (including
-                        // `handlePropagationAccepted` triggered by an
-                        // already-in-flight RESOURCE_PRF callback)
-                        // simply runs after the await, preserving the
-                        // observable order.
-                        let snapshot = pendingOutbound[i]
-                        if snapshot.state == .sending {
-                            // Resource path: in-memory state is still
-                            // `.sending` because RESOURCE_PRF hasn't
-                            // arrived yet. Persist `.outbound` (NOT
-                            // `.sending` — see policy comment above)
-                            // via full-record `saveMessage` so
-                            // `deliveryAttempts` is carried into the
-                            // DB. `handlePropagationAccepted` (or
-                            // `handleOutboundResourceFailed`) will
-                            // overwrite this row when the callback
-                            // fires. On crash before either callback,
-                            // restart re-loads the `.outbound` row
-                            // and retries.
-                            var outboundSnapshot = snapshot
-                            outboundSnapshot.state = .outbound
-                            if !isCancelled(snapshot.hash) { try? await database.saveMessage(outboundSnapshot) }
-                        } else {
-                            // Small-packet path (sendPropagated set
-                            // `state = .sent` after `waitForPacketProof`
-                            // returned true — see
-                            // LXMRouter+Propagation.swift:204-206).
-                            // No callback will fire to overwrite the
-                            // DB; this write IS the terminal state.
-                            // Use `updateMessageState` (state column
-                            // only) — `deliveryAttempts` need not be
-                            // re-persisted because the message is
-                            // already removed from `pendingOutbound`
-                            // and there's no retry path that would
-                            // re-read it.
-                            //
-                            // Greptile round 4 (P1) caught a bug here
-                            // where the previous unconditional
-                            // `saveMessage(.outbound)` clobbered the
-                            // `.sent` state for small-packet successes,
-                            // causing duplicate-propagation on restart.
-                            if !isCancelled(snapshot.hash) { try? await database.updateMessageState(id: snapshot.hash, state: snapshot.state) }
-                        }
-                    } else {
-                        requestPath(nodeHash, automated: true)
-                        let wait = await scheduleAttempt(at: i, towards: nodeHash, pathRequest: true)
-                        notifyDeferred(pendingOutbound[i],
-                                       attempt: pendingOutbound[i].deliveryAttempts,
-                                       retryIn: wait,
-                                       reason: "no path to the propagation node yet — path requested")
-                    }
-
-                default:
-                    // Unknown method, skip
-                    break
-                }
-            } catch where dialNeverConnected.remove(pendingOutbound[i].destinationHash) != nil
-                        && pendingOutbound[i].method == .direct {
-                // The link never came up: the route is stale, the peer was not
-                // tested. Not an attempt (the increment above is undone), and
-                // not retried at once: the wait doubles each time, so a
-                // message to a peer that is off asks a slow link for a path
-                // every ten minutes, not every few seconds, until it is aged
-                // out. Reported as what it is, waiting for a route.
-                let peer = pendingOutbound[i].destinationHash
-                let wait = min(staleRouteWaits[peer].map { $0 * 2 } ?? Self.PATH_REQUEST_WAIT,
-                               Self.MAX_PATH_REQUEST_WAIT)
-                staleRouteWaits[peer] = wait
-                // Siblings queued to this peer are held off for the same time,
-                // so a backlog is not a dial every few seconds.
-                linkBackoff[peer] = Date().addingTimeInterval(wait)
-                pendingOutbound[i].deliveryAttempts -= 1
-                pendingOutbound[i].nextDeliveryAttempt = Date().addingTimeInterval(wait)
-                // Not `awaitingPath`: a path ends that wait at once, and the
-                // path that just failed us is the kind a hub keeps answering
-                // with. Only the clock, or a connection coming up, ends this.
-                pendingOutbound[i].awaitingPath = false
-                reportedWaiting.insert(pendingOutbound[i].hash)
-                notifyDeferred(pendingOutbound[i], attempt: pendingOutbound[i].deliveryAttempts,
-                               retryIn: wait, reason: Self.WAITING_FOR_ROUTE)
-            } catch {
-                // Kept so the eventual `.failed` can say what actually went
-                // wrong rather than "attempts exceeded". Only LXMFError is
-                // recorded: a rethrow from ReticulumSwift is not one of these
-                // cases and there is no honest case to map it onto, so those
-                // still surface as `.maxAttemptsExceeded`.
-                if let lxmfError = error as? LXMFError {
-                    lastDeliveryError[pendingOutbound[i].hash] = lxmfError
-                }
-
-                // Delivery failed, will retry on next cycle
-                // Schedule retry with exponential backoff
-                let target = pendingOutbound[i].method == .propagated
-                    ? (outboundPropagationNode ?? pendingOutbound[i].destinationHash)
-                    : pendingOutbound[i].destinationHash
-                let backoffSeconds = await scheduleAttempt(
-                    at: i, towards: target, pathRequest: false,
-                    floor: min(Double(pendingOutbound[i].deliveryAttempts) * Self.PATH_REQUEST_WAIT, 300.0))
-                let destHex = pendingOutbound[i].destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-                routerLogger.error("Delivery failed for \(destHex): \(error.localizedDescription), retrying in \(backoffSeconds)s")
-                notifyDeferred(pendingOutbound[i],
-                               attempt: pendingOutbound[i].deliveryAttempts,
-                               retryIn: backoffSeconds,
-                               reason: error.localizedDescription)
+                // Whatever is left belongs to another pass or is waiting for
+                // one to finish. The next tick looks again.
+                guard running > 0 else { break }
+                await group.next()
+                running -= 1
             }
         }
 
-        // Remove sent/completed messages from pending (reverse order to preserve indices)
-        for i in indicesToRemove.sorted().reversed() {
-            // Drop any recorded error with the entry that owned it. Without this
-            // a message that threw once and then delivered would leave its error
-            // behind for the lifetime of the router — a slow leak, and a
-            // correctness trap if a later message ever reused the hash.
-            lastDeliveryError.removeValue(forKey: pendingOutbound[i].hash)
-            pathWaits.removeValue(forKey: pendingOutbound[i].hash)
-            carrierWaitReported.remove(pendingOutbound[i].hash)
-            reportedWaiting.remove(pendingOutbound[i].hash)
-            let leaving = pendingOutbound[i].destinationHash
-            pendingOutbound.remove(at: i)
-            // Nothing left for this peer: the next message to it starts fresh.
-            if !pendingOutbound.contains(where: { $0.destinationHash == leaving }) {
-                staleRouteWaits.removeValue(forKey: leaving)
-            }
-        }
-
-        // Persist only what moved.
-        //
-        // `saveMessage` is a full-record write: it re-serialises the packed LXMF
-        // blob — for a photo, hundreds of kilobytes — inside a write transaction
-        // on the same pool the transcript and the conversation list read
-        // through. This used to run for every pending message on every pass,
-        // with no change detection at all, so a queue that could not drain
-        // rewrote the entire outbox to SQLite once a second, per chain. That is
-        // what the UI stall was.
-        var changed: Set<Data> = []
-        for message in pendingOutbound {
-            guard let before = stateBeforePass[message.hash] else {
-                // Appended during this pass — a resource-failure re-enqueue.
-                // Not in the snapshot, so it has to be written.
-                changed.insert(message.hash)
-                continue
-            }
-            if before.0 != message.state || before.1 != message.deliveryAttempts {
-                changed.insert(message.hash)
-            }
-        }
-        await persistPendingState(onlyHashes: changed)
+        activePasses -= 1
+        if activePasses == 0 { processingStartedAt = nil }
 
         // Drop link backoffs that have expired, so the table stays the size of
         // the peers actually being talked to rather than every peer ever tried.
@@ -1820,6 +1612,680 @@ public actor LXMRouter {
         // Re-arm — through the single handle, and only while there is something
         // to come back to.
         scheduleNextPass()
+    }
+
+    /// Whether a pass has any reason to look at a message: anything but one
+    /// whose wait only the clock ends, or already told it has no connection.
+    /// A queue that is only waiting costs a glance a second and no more.
+    private func mayBeDue(_ message: LXMessage) -> Bool {
+        let now = Date()
+        guard message.state == .outbound, message.deliveryAttempts < attemptLimit(message),
+              now.timeIntervalSince1970 - message.timestamp <= maxOutboundAge else { return true }
+        guard carrierAvailable else { return !carrierWaitReported.contains(message.hash) }
+        return message.awaitingPath || (message.nextDeliveryAttempt ?? now) <= now
+    }
+
+    private func usesMailbox(_ hashes: [Data]) -> Bool {
+        let hashes = Set(hashes)
+        return pendingOutbound.contains { $0.method == .propagated && hashes.contains($0.hash) }
+    }
+
+    /// Try one recipient's messages in the order they were written.
+    private func work(through hashes: [Data], to peer: Data, mailbox: Bool) async {
+        defer {
+            busyPeers.remove(peer)
+            if mailbox { mailboxBusy = false }
+        }
+        // Whether this recipient's link already failed on this pass.
+        //
+        // Python stores one link per destination — `self.direct_links[hash] =
+        // RNS.Link(...)` at LXMRouter.py:2832 — so N messages to one peer share
+        // a single attempt. This port removes the link on failure, so without
+        // this every message queued behind the first would pay the full
+        // establishment timeout again.
+        var linkFailed = false
+        for hash in hashes {
+            guard !isShutdown, let before = pendingOutbound.first(where: { $0.hash == hash }) else { continue }
+            if await tryDelivery(of: hash, linkFailed: &linkFailed) {
+                leaveQueue(hash)
+            } else if let after = pendingOutbound.first(where: { $0.hash == hash }),
+                      after.state != before.state || after.deliveryAttempts != before.deliveryAttempts {
+                // Only what moved. `saveMessage` rewrites the packed message,
+                // hundreds of kilobytes for a photo, in a write transaction on
+                // the pool the transcript reads through; doing it for the whole
+                // queue on every pass was a visible stall. The next attempt's
+                // time has no column, so a pushed-back one writes nothing.
+                await persistPendingState(onlyHashes: [hash])
+            }
+        }
+    }
+
+    /// Take a message that is finished with out of the queue, and what was
+    /// remembered about it.
+    private func leaveQueue(_ hash: Data) {
+        // The first with this hash: a transfer that failed at once may have
+        // queued it again behind the copy that is leaving.
+        guard let i = pendingOutbound.firstIndex(where: { $0.hash == hash }) else { return }
+        let left = pendingOutbound.remove(at: i)
+        let peer = left.destinationHash
+        // One being offered again also leaves the queue, and keeps its wait.
+        if [.failed, .cancelled, .rejected].contains(left.state) { offerWaits.removeValue(forKey: hash) }
+        // So does one sent direct, until its proof comes: it may be back.
+        if ![.outbound, .sending].contains(left.state), left.state != .sent || left.method == .propagated {
+            directRests.removeValue(forKey: hash)
+        }
+        lastDeliveryError.removeValue(forKey: hash)
+        pathWaits.removeValue(forKey: hash)
+        carrierWaitReported.remove(hash)
+        reportedWaiting.remove(hash)
+        refusedByConnection.remove(hash)
+        // Nothing left for this peer: the next message to it starts fresh.
+        if !pendingOutbound.contains(where: { $0.destinationHash == peer }) {
+            staleRouteWaits.removeValue(forKey: peer)
+            unansweredRoutes.removeValue(forKey: peer)
+        }
+    }
+
+    /// One look at one queued message: try it if it is due.
+    ///
+    /// - Returns: whether it is finished with, and leaves the queue.
+    private func tryDelivery(of hash: Data, linkFailed: inout Bool) async -> Bool {
+        // As it stands before anything below suspends.
+        let queued = pendingOutbound[hash: hash]
+
+        // Check if message already delivered
+        if queued.state == .delivered {
+            return true
+        }
+
+        // Check if message cancelled
+        if queued.state == .cancelled {
+            notifyFailure(queued, reason: .invalidStateTransition(from: .outbound, to: .cancelled))
+            return true
+        }
+
+        // Check if message rejected (terminal — mirrors python
+        // LXMRouter.py:2552-2556: `state == REJECTED` removes
+        // from `pending_outbound` and fires the failed callback).
+        // The most common source is
+        // `handlePropagationSignalingPacket` setting `.rejected`
+        // on an ERROR_INVALID_STAMP from the propagation node;
+        // `handleOutboundResourceFailed` also sets `.rejected`
+        // on a DIRECT-path resource REJECTED conclusion
+        // (LXMessage.py:597). Without this guard the rejected
+        // message would fall into the per-method `switch` below
+        // and burn the retry budget on a known-terminal message.
+        //
+        // notifyFailure is intentionally NOT called here: the
+        // signal handler / resource handler that set `.rejected`
+        // is responsible for delegate notification (it has the
+        // failure reason context — stampValidationFailed vs
+        // resource REJECTED — that `processOutbound` does not).
+        if queued.state == .rejected {
+            return true
+        }
+
+        // Check if message has been pending too long (prevents crash loops from stuck messages)
+        let messageAge = Date().timeIntervalSince1970 - queued.timestamp
+        if messageAge > maxOutboundAge {
+            pendingOutbound[hash: hash].state = .failed
+            let expiredMsg = pendingOutbound[hash: hash]
+            failedOutbound.append(expiredMsg)
+            Task.detached { [database] in
+                try? await database.updateMessageState(id: expiredMsg.hash, state: .failed)
+            }
+            let destHex = expiredMsg.destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+            routerLogger.warning("Message expired (age=\(Int(messageAge))s): dest=\(destHex)")
+            notifyFailure(expiredMsg, reason: .maxAttemptsExceeded)
+            return true
+        }
+
+        // Direct attempts spent, and a propagation node is set: hand the
+        // message to the node instead of failing it. Sideband's
+        // `try_propagation_on_fail`. Without this a message queued as
+        // direct while a path existed never reached the mailbox once the
+        // path went away (Day and iPad mini, 14 Dec 2026).
+        if queued.deliveryAttempts >= attemptLimit(queued),
+           handToPropagation(of: hash, afterFailure: true) {
+            return false
+        }
+
+        // Check if max delivery attempts exceeded
+        if queued.deliveryAttempts >= attemptLimit(queued) {
+            pendingOutbound[hash: hash].state = .failed
+            let failedMsg = pendingOutbound[hash: hash]
+            failedOutbound.append(failedMsg)
+
+            // Update database
+            Task.detached { [database] in
+                try? await database.updateMessageState(id: failedMsg.hash, state: .failed)
+            }
+
+            // Notify delegate with the error that actually burned the
+            // budget, falling back to the generic reason when the last
+            // throw was not an LXMFError (or when the message aged out
+            // without ever being attempted).
+            notifyFailure(failedMsg, reason: lastDeliveryError[failedMsg.hash] ?? .maxAttemptsExceeded)
+            lastDeliveryError.removeValue(forKey: failedMsg.hash)
+            return true
+        }
+
+        // Nothing to carry it is not an attempt. The message stays pending.
+        if !carrierAvailable {
+            if carrierWaitReported.insert(hash).inserted {
+                reportedWaiting.insert(hash)
+                notifyDeferred(queued, attempt: queued.deliveryAttempts,
+                               retryIn: Self.PROCESSING_INTERVAL, reason: Self.WAITING_FOR_CONNECTION)
+            }
+            return false
+        }
+
+        // Check if should attempt delivery now
+        let destHex = queued.destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let shouldAttempt = await shouldAttemptDelivery(queued)
+        if !shouldAttempt {
+            return false
+        }
+
+        // The first dial went unanswered. A new route is tried at once;
+        // without one by the end of the wait it is the mailbox, and a message
+        // that may not use it goes on as before.
+        let recipient = queued.destinationHash
+        if queued.method == .direct, unansweredRoutes[recipient] != nil {
+            if await hasNewRoute(recipient) {
+                linkBackoff[recipient] = nil
+            } else if let until = linkBackoff[recipient], until > Date() {
+                // Queued behind the message that dialled: the same wait.
+                pendingOutbound[hash: hash].nextDeliveryAttempt = until
+                pendingOutbound[hash: hash].awaitingPath = true
+                reportedWaiting.insert(hash)
+                notifyDeferred(pendingOutbound[hash: hash], attempt: queued.deliveryAttempts,
+                               retryIn: until.timeIntervalSinceNow, reason: Self.WAITING_FOR_ROUTE)
+                return false
+            } else if handToPropagation(of: hash, afterFailure: true) {
+                return false
+            } else {
+                unansweredRoutes[recipient] = nil
+            }
+        }
+
+        // An attempt that never reached the network is not an attempt. With
+        // no path, ask for one and look again later, doubling the wait so a
+        // slow link is not asked every few seconds for a day. A path
+        // arriving ends the wait early (`shouldAttemptDelivery`).
+        //
+        // An opportunistic message keeps its pathless tries first, counted
+        // as they always were; this takes over at the pass where the
+        // opportunistic branch below would have asked for the path.
+        //
+        // A message for the mailbox needs a path to the propagation node,
+        // not to its recipient, and waits for that the same way. With no
+        // node set it goes on to the propagated branch, which waits for one.
+        let pathlessTry = pendingOutbound[hash: hash].method == .opportunistic
+            && pendingOutbound[hash: hash].deliveryAttempts + 1 < Self.MAX_PATHLESS_TRIES
+        // The other way round too: a message for a mailbox this device
+        // cannot reach goes direct once the recipient itself is reachable.
+        // Two messages on the mini sat "Waiting for a Route…" for a day,
+        // waiting on a path to a mailbox it would never hear again, while a
+        // live link to their recipient carried newer messages past them.
+        // Not straight after a direct try failed, though: see `mayGoDirect`.
+        if pendingOutbound[hash: hash].method == .propagated, mayGoDirect(pendingOutbound[hash: hash]),
+           let node = outboundPropagationNode, await !hasPath(node),
+           await hasPath(pendingOutbound[hash: hash].destinationHash) {
+            pendingOutbound[hash: hash].method = .direct
+            pendingOutbound[hash: hash].awaitingPath = false
+            routerLogger.info("Mailbox unreachable, recipient reachable: sending \(destHex) direct")
+        }
+        let pathTarget = pendingOutbound[hash: hash].method == .propagated
+            ? outboundPropagationNode : pendingOutbound[hash: hash].destinationHash
+        // A message for the mailbox can be handed over only once it can be
+        // encrypted to its recipient. With no keys for them at all, ask the
+        // network for their path — the answer carries their announce, and
+        // so their keys — rather than spending the budget on attempts that
+        // can only throw "no path". Only asking for the node's path, which
+        // this device already had, is why such a message never left: it ran
+        // out its eight tries without one request for the recipient.
+        var waitTarget: Data?
+        if pendingOutbound[hash: hash].method == .propagated,
+           await recipientIdentity(for: pendingOutbound[hash: hash].destinationHash) == nil {
+            waitTarget = pendingOutbound[hash: hash].destinationHash
+        } else if let pathTarget, await !hasPath(pathTarget) {
+            waitTarget = pathTarget
+        }
+        if let waitTarget, !pathlessTry {
+            // The first path request has had its wait and found nothing.
+            // (Build 51, 8ee1e58: a direct message goes to the mailbox.)
+            if pathWaits[hash] != nil, handToPropagation(of: hash) {
+                pathWaits[hash] = nil
+                return false
+            }
+            let wait = min(pathWaits[hash].map { $0 * 2 } ?? Self.PATH_REQUEST_WAIT, Self.MAX_PATH_REQUEST_WAIT)
+            pathWaits[hash] = wait
+            requestPath(waitTarget, automated: true)
+            pendingOutbound[hash: hash].nextDeliveryAttempt = Date().addingTimeInterval(wait)
+            pendingOutbound[hash: hash].awaitingPath = true
+            reportedWaiting.insert(hash)
+            notifyDeferred(pendingOutbound[hash: hash], attempt: pendingOutbound[hash: hash].deliveryAttempts,
+                           retryIn: wait, reason: Self.WAITING_FOR_ROUTE)
+            return false
+        }
+        pathWaits[hash] = nil
+        if reportedWaiting.remove(hash) != nil {
+            notifyDeferred(pendingOutbound[hash: hash], attempt: pendingOutbound[hash: hash].deliveryAttempts,
+                           retryIn: 0, reason: Self.ATTEMPT_STARTED)
+        }
+
+        // Increment delivery attempts
+        pendingOutbound[hash: hash].deliveryAttempts += 1
+        pendingOutbound[hash: hash].awaitingPath = false
+        let started = Date()
+
+        // Attempt delivery based on method
+        var finished = false
+        do {
+            switch pendingOutbound[hash: hash].method {
+            case .opportunistic:
+                // Opportunistic delivery: single packet via transport
+                let destHashHex = pendingOutbound[hash: hash].destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+                routerLogger.info("Processing opportunistic to \(destHashHex), attempts=\(self.pendingOutbound[hash: hash].deliveryAttempts)")
+
+                // Check if we need path and don't have one
+                let hasPathForOpp = await hasPath(pendingOutbound[hash: hash].destinationHash)
+
+                if pendingOutbound[hash: hash].deliveryAttempts >= Self.MAX_PATHLESS_TRIES, !hasPathForOpp {
+                    // Request path and wait
+                    requestPath(pendingOutbound[hash: hash].destinationHash, automated: true)
+                    _ = await scheduleAttempt(of: hash, towards: pendingOutbound[hash: hash].destinationHash, pathRequest: true)
+                } else {
+                    // Attempt send (copy out for inout async call, then write back)
+                    routerLogger.debug("Calling sendOpportunistic for \(destHashHex)")
+                    var msg = pendingOutbound[hash: hash]
+                    try await sendOpportunistic(&msg)
+                    pendingOutbound[hash: hash] = msg
+                    reapplyCancel(hash)
+                    routerLogger.info("sendOpportunistic completed for \(destHashHex)")
+                    finished = true
+
+                    let snapshot = pendingOutbound[hash: hash]
+                    if snapshot.state == .sent {
+                        try? await database.markAwaitingProof(id: hash, state: .sent, attempts: snapshot.deliveryAttempts)
+                    }
+                }
+
+            case .direct:
+                // Direct delivery: over link
+                let destHashHex = pendingOutbound[hash: hash].destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+                let hasPathToRecipient = await hasPath(pendingOutbound[hash: hash].destinationHash)
+                let attempt = pendingOutbound[hash: hash].deliveryAttempts
+                routerLogger.info("Direct delivery: dest=\(destHashHex), hasPath=\(hasPathToRecipient), attempt=\(attempt)")
+                routerLogger.debug("Checking path to \(destHashHex), hasPath=\(hasPathToRecipient)")
+                let peer = pendingOutbound[hash: hash].destinationHash
+                let backedOff = linkBackoff[peer].map { Date() < $0 } ?? false
+                if linkFailed || backedOff {
+                    // A link attempt to this peer already failed — either a
+                    // sibling message paid the establishment timeout earlier
+                    // in this pass, or one did within the last
+                    // `PATH_REQUEST_WAIT` seconds in an earlier pass.
+                    // Charging this message for the same answer is the
+                    // multiplication the in-pass set was added to remove;
+                    // `linkBackoff` carries that fact across the one-second
+                    // gap between passes, where it used to be forgotten.
+                    //
+                    // The attempt increment is undone: the budget exists to
+                    // count tries against the network, and this message
+                    // never reached it. So this can delay an attempt but can
+                    // never fail a message.
+                    pendingOutbound[hash: hash].deliveryAttempts -= 1
+                    pendingOutbound[hash: hash].nextDeliveryAttempt =
+                        Date().addingTimeInterval(Self.PATH_REQUEST_WAIT)
+                    notifyDeferred(pendingOutbound[hash: hash],
+                                   attempt: pendingOutbound[hash: hash].deliveryAttempts,
+                                   retryIn: Self.PATH_REQUEST_WAIT,
+                                   reason: linkFailed
+                                       ? "link to this peer already failed on this pass"
+                                       : "link to this peer failed moments ago")
+                } else if hasPathToRecipient {
+                    // Attempt link-based send (copy out for inout async call)
+                    routerLogger.info("Starting sendDirect to \(destHashHex)")
+                    var msg = pendingOutbound[hash: hash]
+                    do {
+                        try await sendDirect(&msg)
+                    } catch {
+                        // Record before rethrowing, so the siblings behind
+                        // this one in the same pass are spared the wait —
+                        // and so is anything queued to this peer before the
+                        // backoff expires. `getOrEstablishLink` clears the
+                        // backoff the moment a link to this peer does come
+                        // up, so a peer that wakes is not held off.
+                        //
+                        // Both records are set on any `sendDirect` throw,
+                        // not only an establishment timeout, which is the
+                        // predicate the in-pass set already used. A throw
+                        // from packing or encryption is not evidence about
+                        // the peer, but the cost of treating it as such is
+                        // one deferral that spends no attempt budget.
+                        // Cancelled once the link was up: that says nothing
+                        // about the peer, so it is not recorded as a link failure.
+                        if isCancelled(msg.hash) {
+                            pendingOutbound[hash: hash] = msg
+                            reapplyCancel(hash)
+                            throw error
+                        }
+                        linkFailed = true
+                        linkBackoff[pendingOutbound[hash: hash].destinationHash] =
+                            Date().addingTimeInterval(Self.PATH_REQUEST_WAIT)
+                        pendingOutbound[hash: hash] = msg
+                        reapplyCancel(hash)
+                        throw error
+                    }
+                    pendingOutbound[hash: hash] = msg
+                    reapplyCancel(hash)
+                    routerLogger.info("sendDirect completed to \(destHashHex)")
+                    finished = true
+
+                    // DB persistence policy mirrors the PROPAGATED
+                    // branch's two-path treatment. Greptile flagged
+                    // (PR #7 round 5) that the previous unconditional
+                    // `Task.detached { .sent }` here left a large
+                    // DIRECT resource transfer with the DB at `.sent`
+                    // immediately after `sendDirect` returned — even
+                    // though the resource was still in flight. A
+                    // crash before RESOURCE_PRF arrived would leave
+                    // the message "sent" on disk with no
+                    // re-enqueue, and the recipient would never get
+                    // it.
+                    //
+                    // Now branched the same way as PROPAGATED
+                    // (LXMRouter.swift:805-842):
+                    //   - sendDirect's small-packet path returns
+                    //     with state=.sent; persist `.sent` via
+                    //     `updateMessageState` (state-column only).
+                    //   - sendDirect's resource path returns with
+                    //     state=.sending; persist `.outbound` via
+                    //     full-record `saveMessage` so
+                    //     `deliveryAttempts` is carried into the DB
+                    //     and a crash between here and the
+                    //     resource callback re-enqueues the
+                    //     message at the right attempt count.
+                    // Both writes are awaited inside the actor so
+                    // the callback writes (`.delivered` for
+                    // success, `.outbound` again for re-enqueue,
+                    // `.rejected`/`.cancelled` for terminals) are
+                    // strictly serialized after this one. Without
+                    // the await, a fast RESOURCE_PRF could land
+                    // its `.delivered` write before this
+                    // `.outbound` write and get clobbered.
+                    let snapshot = pendingOutbound[hash: hash]
+                    if snapshot.state == .sending {
+                        var outboundSnapshot = snapshot
+                        outboundSnapshot.state = .outbound
+                        if !isCancelled(snapshot.hash) { try? await database.saveMessage(outboundSnapshot) }
+                    } else {
+                        if !isCancelled(hash) {
+                            // With the attempts it has used: a relaunch
+                            // before the proof comes picks it up from here.
+                            try? await database.markAwaitingProof(id: hash, state: snapshot.state,
+                                                                  attempts: snapshot.deliveryAttempts)
+                        }
+                    }
+                } else {
+                    // Need path first
+                    routerLogger.notice("No path to \(destHashHex), requesting path")
+                    requestPath(pendingOutbound[hash: hash].destinationHash, automated: true)
+                    let wait = await scheduleAttempt(of: hash, towards: pendingOutbound[hash: hash].destinationHash, pathRequest: true)
+                    notifyDeferred(pendingOutbound[hash: hash],
+                                   attempt: pendingOutbound[hash: hash].deliveryAttempts,
+                                   retryIn: wait,
+                                   reason: "no path yet — path requested")
+                }
+
+            case .propagated:
+                let destHashHex = pendingOutbound[hash: hash].destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+
+                guard let nodeHash = outboundPropagationNode else {
+                    // Propagation node not yet configured - don't count as attempt, retry soon
+                    //
+                    // Note this is the one path that does NOT age out: the
+                    // undo means the budget never advances, so a message
+                    // here retries every three seconds indefinitely. That is
+                    // deliberate — the node is expected to arrive — but it
+                    // is exactly the shape that looks like a hang from
+                    // outside, so it is reported like every other deferral.
+                    pendingOutbound[hash: hash].deliveryAttempts -= 1  // Undo increment
+                    pendingOutbound[hash: hash].nextDeliveryAttempt = Date().addingTimeInterval(3)
+                    notifyDeferred(pendingOutbound[hash: hash],
+                                   attempt: pendingOutbound[hash: hash].deliveryAttempts,
+                                   retryIn: 3,
+                                   reason: "waiting for a propagation node to be set")
+                    break
+                }
+
+                let hasPathToNode = await hasPath(nodeHash)
+
+                if hasPathToNode {
+                    var msg = pendingOutbound[hash: hash]
+                    try await sendPropagated(&msg)
+                    pendingOutbound[hash: hash] = msg
+                    reapplyCancel(hash)
+                    finished = true
+
+                    // Mirror python LXMRouter.py:2675-2728 +
+                    // LXMessage.send() (LXMessage.py:498-512):
+                    // PROPAGATED+RESOURCE leaves message.state =
+                    // .sending in memory until the resource-
+                    // completion callback (handlePropagationAccepted
+                    // / handleOutboundResourceFailed) fires when
+                    // RESOURCE_PRF or a resource-conclusion is
+                    // received. Persisting `.sent` unconditionally
+                    // here would lie to consumers (background
+                    // fetch, app re-launch) about a message whose
+                    // upload may still fail — they would skip the
+                    // retry and the message would be silently
+                    // stuck.
+                    //
+                    // The small-packet branch of sendPropagated
+                    // (LXMRouter+Propagation.swift:202-207) DOES
+                    // await proof inline before returning and
+                    // sets message.state = .sent there, so only
+                    // for the resource path is the in-memory
+                    // state still .sending at this point.
+                    //
+                    // DB-persistence policy for the resource path:
+                    // we deliberately do NOT persist `.sending` to
+                    // the DB. `loadPendingOutbound()` filters
+                    // strictly on `state == .outbound`
+                    // (LXMFDatabase.swift:459-468), so a `.sending`
+                    // row is invisible to the restart queue and a
+                    // crash during the in-flight window (this
+                    // detached write → resource callback) would
+                    // permanently strand the message.
+                    //
+                    // Instead we persist a full message record
+                    // with state `.outbound` (safe fallback —
+                    // restart-recoverable) and the CURRENT
+                    // `deliveryAttempts` count. The in-flight
+                    // callbacks (handlePropagationAccepted,
+                    // handleOutboundResourceFailed) overwrite this
+                    // with the real terminal state when they fire.
+                    // Using `saveMessage` (full record) rather
+                    // than `updateMessageState` (state column
+                    // only) is load-bearing — without persisting
+                    // `deliveryAttempts`, a resource-failure
+                    // re-enqueue via `handleOutboundResourceFailed`
+                    // would reload `deliveryAttempts = 0` from the
+                    // DB and effectively grant unlimited retries,
+                    // bypassing `MAX_DELIVERY_ATTEMPTS`.
+                    // ORDERING NOTE — awaited (not detached) on
+                    // purpose. The matching `.sent` write in
+                    // `handlePropagationAccepted` is also awaited
+                    // inside the actor, so the two are serialized
+                    // by the actor's mailbox: this `.outbound`
+                    // write completes before `handlePropagationAccepted`
+                    // can run, so a fast RESOURCE_PRF can NEVER
+                    // observe its `.sent` write being clobbered
+                    // by a late-landing `.outbound` write. If
+                    // either of these is changed back to
+                    // `Task.detached`, the race greptile flagged
+                    // (4/5 round, PR #7) returns:
+                    //
+                    //   T0: processOutbound detaches `.outbound`
+                    //   T1: sendPropagated returns
+                    //   T2: RESOURCE_PRF arrives (fast network)
+                    //   T3: handlePropagationAccepted detaches `.sent`
+                    //   T4: global executor runs `.sent` before
+                    //       `.outbound` (no order guarantee)
+                    //   T5: next launch: `.outbound` row → re-send
+                    //       of an already-propagated message.
+                    //
+                    // The DB write is cheap (single-row UPDATE on
+                    // GRDB's serial write pool) and the actor
+                    // suspension during this `await` is bounded —
+                    // any queued mailbox work (including
+                    // `handlePropagationAccepted` triggered by an
+                    // already-in-flight RESOURCE_PRF callback)
+                    // simply runs after the await, preserving the
+                    // observable order.
+                    let snapshot = pendingOutbound[hash: hash]
+                    if snapshot.state == .sending {
+                        // Resource path: in-memory state is still
+                        // `.sending` because RESOURCE_PRF hasn't
+                        // arrived yet. Persist `.outbound` (NOT
+                        // `.sending` — see policy comment above)
+                        // via full-record `saveMessage` so
+                        // `deliveryAttempts` is carried into the
+                        // DB. `handlePropagationAccepted` (or
+                        // `handleOutboundResourceFailed`) will
+                        // overwrite this row when the callback
+                        // fires. On crash before either callback,
+                        // restart re-loads the `.outbound` row
+                        // and retries.
+                        var outboundSnapshot = snapshot
+                        outboundSnapshot.state = .outbound
+                        if !isCancelled(snapshot.hash) { try? await database.saveMessage(outboundSnapshot) }
+                    } else {
+                        // Small-packet path (sendPropagated set
+                        // `state = .sent` after `waitForPacketProof`
+                        // returned true — see
+                        // LXMRouter+Propagation.swift:204-206).
+                        // No callback will fire to overwrite the
+                        // DB; this write IS the terminal state.
+                        // Use `updateMessageState` (state column
+                        // only) — `deliveryAttempts` need not be
+                        // re-persisted because the message is
+                        // already removed from `pendingOutbound`
+                        // and there's no retry path that would
+                        // re-read it.
+                        //
+                        // Greptile round 4 (P1) caught a bug here
+                        // where the previous unconditional
+                        // `saveMessage(.outbound)` clobbered the
+                        // `.sent` state for small-packet successes,
+                        // causing duplicate-propagation on restart.
+                        mailboxCopies.removeAll { $0.hash == hash }
+                        if !isCancelled(hash) { try? await database.markInMailbox(id: hash) }
+                    }
+                } else {
+                    requestPath(nodeHash, automated: true)
+                    let wait = await scheduleAttempt(of: hash, towards: nodeHash, pathRequest: true)
+                    notifyDeferred(pendingOutbound[hash: hash],
+                                   attempt: pendingOutbound[hash: hash].deliveryAttempts,
+                                   retryIn: wait,
+                                   reason: "no path to the propagation node yet — path requested")
+                }
+
+            default:
+                // Unknown method, skip
+                break
+            }
+        } catch where dialNeverConnected.remove(pendingOutbound[hash: hash].destinationHash) != nil
+                    && pendingOutbound[hash: hash].method == .direct {
+            // The link never came up: the route is stale, the peer was not
+            // tested. Not an attempt (the increment above is undone), and
+            // not retried at once: the wait doubles each time, so a
+            // message to a peer that is off asks a slow link for a path
+            // every ten minutes, not every few seconds, until it is aged
+            // out. Reported as what it is, waiting for a route.
+            let peer = pendingOutbound[hash: hash].destinationHash
+            var wait = min(staleRouteWaits[peer].map { $0 * 2 } ?? Self.PATH_REQUEST_WAIT,
+                           Self.MAX_PATH_REQUEST_WAIT)
+            staleRouteWaits[peer] = wait
+            if unansweredRoutes[peer]?.nothingElseUp == true {
+                if mayUseMailbox(pendingOutbound[hash: hash]) {
+                    wait = Self.NEWER_ROUTE_WAIT
+                } else {
+                    unansweredRoutes[peer] = nil
+                }
+            }
+            // Siblings queued to this peer are held off for the same time,
+            // so a backlog is not a dial every few seconds.
+            linkBackoff[peer] = Date().addingTimeInterval(wait)
+            pendingOutbound[hash: hash].deliveryAttempts -= 1
+            let retry = unansweredRoutes[peer] != nil
+            if !retry, handToPropagation(of: hash, afterFailure: true) { return false }
+            pendingOutbound[hash: hash].nextDeliveryAttempt = Date().addingTimeInterval(wait)
+            // Not `awaitingPath`: a path ends that wait at once, and the
+            // path that just failed us is the kind a hub keeps answering
+            // with. Only the clock, or a connection coming up, ends this.
+            // The exception is the one retry over a new route, which
+            // `hasNewRoute` ends, and it does not count that kind.
+            pendingOutbound[hash: hash].awaitingPath = retry
+            reportedWaiting.insert(hash)
+            notifyDeferred(pendingOutbound[hash: hash], attempt: pendingOutbound[hash: hash].deliveryAttempts,
+                           retryIn: wait, reason: Self.WAITING_FOR_ROUTE)
+        } catch {
+            let target = pendingOutbound[hash: hash].method == .propagated
+                ? (outboundPropagationNode ?? pendingOutbound[hash: hash].destinationHash)
+                : pendingOutbound[hash: hash].destinationHash
+            let refused = Self.neverLeft(error)
+            if refused, await !routeStands(target, since: started) {
+                // The route's own connection would not take it, and the
+                // transport has dropped that route and asked for another
+                // over one that works. Nothing was tried against the
+                // network, so it was not an attempt. The answer ends the
+                // wait by arriving. When the next route is refused as well,
+                // it is the mailbox for a message that may use it, and the
+                // clock alone for one that may not.
+                //
+                // A refusal that left the route standing is the only
+                // connection there is refusing, and counts as it always did.
+                let peer = pendingOutbound[hash: hash].destinationHash
+                let before = staleRouteWaits[peer]
+                let wait = min(before.map { $0 * 2 } ?? Self.PATH_REQUEST_WAIT, Self.MAX_PATH_REQUEST_WAIT)
+                staleRouteWaits[peer] = wait
+                pendingOutbound[hash: hash].deliveryAttempts -= 1
+                if before != nil, handToPropagation(of: hash, afterFailure: true) { return false }
+                if before == nil { linkBackoff[peer] = nil }
+                pendingOutbound[hash: hash].nextDeliveryAttempt = Date().addingTimeInterval(wait)
+                pendingOutbound[hash: hash].awaitingPath = before == nil
+                reportedWaiting.insert(hash)
+                notifyDeferred(pendingOutbound[hash: hash], attempt: pendingOutbound[hash: hash].deliveryAttempts,
+                               retryIn: wait, reason: Self.WAITING_FOR_ROUTE)
+                return finished
+            }
+            if refused { refusedByConnection.insert(hash) }
+
+            // Kept so the eventual `.failed` can say what actually went
+            // wrong rather than "attempts exceeded". Only LXMFError is
+            // recorded: a rethrow from ReticulumSwift is not one of these
+            // cases and there is no honest case to map it onto, so those
+            // still surface as `.maxAttemptsExceeded`.
+            if let lxmfError = error as? LXMFError {
+                lastDeliveryError[hash] = lxmfError
+            }
+
+            // Delivery failed, will retry on next cycle
+            // Schedule retry with exponential backoff
+            let backoffSeconds = await scheduleAttempt(
+                of: hash, towards: target, pathRequest: false,
+                floor: min(Double(pendingOutbound[hash: hash].deliveryAttempts) * Self.PATH_REQUEST_WAIT, 300.0))
+            let destHex = pendingOutbound[hash: hash].destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+            routerLogger.error("Delivery failed for \(destHex): \(error.localizedDescription), retrying in \(backoffSeconds)s")
+            notifyDeferred(pendingOutbound[hash: hash],
+                           attempt: pendingOutbound[hash: hash].deliveryAttempts,
+                           retryIn: backoffSeconds,
+                           reason: error.localizedDescription)
+        }
+        return finished
     }
 
     /// Arm the next timed pass, replacing any re-arm already outstanding.
@@ -1870,11 +2336,10 @@ public actor LXMRouter {
     /// leave a second chain behind it.
     public func kickOutbound() {
         guard !isShutdown else { return }
-        // A pass is already running and will re-arm itself when it finishes; the
-        // message is in `pendingOutbound` already, so it is seen either by that
-        // pass or by the next one. Counted so the diagnostic can tell a busy
-        // pump from a dead one.
-        guard !processingOutbound else {
+        // Everybody with something queued is being tried already, and the next
+        // pass is armed. Counted so the diagnostic can tell a busy pump from a
+        // dead one.
+        if activePasses > 0, pendingOutbound.allSatisfy({ busyPeers.contains($0.destinationHash) }) {
             processingSkipsSinceRead += 1
             processingSkipsTotal += 1
             return
@@ -1981,8 +2446,21 @@ public actor LXMRouter {
         // greptile round 4).
         if !isCancelled(messageHash) { try? await database.updateMessageState(id: messageHash, state: .delivered) }
 
-        // Its timer, if it went as a link packet, has nothing left to do.
+        // Its timer has nothing left to do, and a copy queued to go again,
+        // because this proof was slow, need not go.
         awaitingLinkProof.removeValue(forKey: messageHash)
+        directRests.removeValue(forKey: messageHash)
+        for i in pendingOutbound.indices where pendingOutbound[i].hash == messageHash && !isCancelled(messageHash) {
+            pendingOutbound[i].state = .delivered
+        }
+
+        // They answered, so whatever is still queued to them should go now
+        // rather than sit out a backoff learned when they could not be reached.
+        // Without this an older message stayed "Waiting for a Route…" above
+        // newer ones marked Delivered (#132), until its doubled wait ran out.
+        if let delivered = try? await database.getMessage(id: messageHash) {
+            peerProvedReachable(delivered.destinationHash)
+        }
 
         // A ticket that arrived need not be sent again for a day.
         // Python: LXMRouter.py:2764-2768.
@@ -2036,6 +2514,8 @@ public actor LXMRouter {
             return
         }
         let msgHex = messageHash.prefix(8).map { String(format: "%02x", $0) }.joined()
+        offerWaits.removeValue(forKey: messageHash)
+        directRests.removeValue(forKey: messageHash)
 
         if pendingPropagationResources.remove(resourceHash) != nil {
             // PROPAGATED resource transfer — python `__mark_propagated`.
@@ -2088,8 +2568,9 @@ public actor LXMRouter {
     /// - Parameters:
     ///   - resourceHash: 32-byte resource hash from the failed transfer.
     ///   - resourceState: Terminal `ResourceState` reported by reticulum-swift.
+    ///   - unanswered: The recipient never asked for a part and never refused.
     public func handleOutboundResourceFailed(
-        resourceHash: Data, resourceState: ResourceState, link: Link? = nil
+        resourceHash: Data, resourceState: ResourceState, link: Link? = nil, unanswered: Bool = false
     ) async {
         let resHex = resourceHash.prefix(8).map { String(format: "%02x", $0) }.joined()
         let wasPropagation = pendingPropagationResources.remove(resourceHash) != nil
@@ -2100,6 +2581,8 @@ public actor LXMRouter {
         // Cancelled while it was in flight: not retried, and its row not rewritten.
         if isCancelled(messageHash) {
             pendingPropagationSends.removeAll { $0 == messageHash }
+            offerWaits.removeValue(forKey: messageHash)
+            directRests.removeValue(forKey: messageHash)
             return
         }
         let msgHex = messageHash.prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -2265,6 +2748,8 @@ public actor LXMRouter {
         // the UI to render (and for any background-fetch / app-
         // re-launch consumer to see).
         if isTerminal {
+            offerWaits.removeValue(forKey: messageHash)
+            directRests.removeValue(forKey: messageHash)
             // Terminal resource conclusion (`.cancelled` either path,
             // `.rejected` DIRECT-only). The message was already
             // removed from `pendingOutbound` by `processOutbound`'s
@@ -2362,8 +2847,38 @@ public actor LXMRouter {
             let plan = await attemptSchedule(towards: target, pathRequest: false, floor: Self.PATH_REQUEST_WAIT)
             msg.nextDeliveryAttempt = Date().addingTimeInterval(plan.wait)
             msg.maxDeliveryAttempts = plan.limit
-            pendingOutbound.append(msg)
-            routerLogger.info("\(msgHex, privacy: .public) re-enqueued for retry (attempts so far: \(msg.deliveryAttempts), next attempt in \(Int(Self.PATH_REQUEST_WAIT))s)")
+            if movedTransfers[messageHash] == true {
+                // Nothing went wrong, so there is nothing to wait out or count.
+                movedTransfers[messageHash] = false
+                msg.nextDeliveryAttempt = Date()
+                msg.deliveryAttempts = max(0, msg.deliveryAttempts - 1)
+                pendingOutbound.append(msg)
+                routerLogger.info("\(msgHex, privacy: .public) moves to a faster connection")
+            } else if unanswered, !wasPropagation {
+                // The link came up and the offer met silence: a phone short of
+                // room for it, or with the app in the background, stays quiet
+                // because a refusal would end the message. So it is not an
+                // attempt, and the wait doubles instead. Only the age limit
+                // ends it. A refusal still ends it at once, above.
+                let last = offerWaits[messageHash]
+                let wait = max(plan.wait, min(last.map { $0 * 2 } ?? Self.PATH_REQUEST_WAIT, Self.MAX_OFFER_WAIT))
+                offerWaits[messageHash] = wait
+                msg.deliveryAttempts = max(0, msg.deliveryAttempts - 1)
+                msg.nextDeliveryAttempt = Date().addingTimeInterval(wait)
+                try? await database.updateDeliveryAttempts(id: messageHash, attempts: msg.deliveryAttempts)
+                pendingOutbound.append(msg)
+                // Silence twice: a mailbox that has room for it will do.
+                if last != nil, pendingOutbound.filter({ $0.hash == messageHash }).count == 1,
+                   handToPropagation(of: messageHash, afterFailure: true) {
+                    offerWaits.removeValue(forKey: messageHash)
+                } else {
+                    notifyDeferred(msg, attempt: msg.deliveryAttempts, retryIn: wait, reason: Self.WAITING_FOR_ANSWER)
+                }
+                routerLogger.info("\(msgHex, privacy: .public) offered, no answer; next offer in \(Int(wait))s")
+            } else {
+                pendingOutbound.append(msg)
+                routerLogger.info("\(msgHex, privacy: .public) re-enqueued for retry (attempts so far: \(msg.deliveryAttempts), next attempt in \(Int(Self.PATH_REQUEST_WAIT))s)")
+            }
         } catch {
             routerLogger.error("Failed to re-enqueue \(msgHex, privacy: .public): \(error)")
             return
@@ -2403,6 +2918,7 @@ public actor LXMRouter {
         // but the cleanup keeps the set bounded.
         pendingPropagationSends.removeAll { $0 == messageHash }
         pendingPropagationRejections.remove(messageHash)
+        mailboxCopies.removeAll { $0.hash == messageHash }
 
         // Update database state to sent (NOT delivered — see comment on
         // handleResourceTransferComplete + python LXMessage.py:568-578).
@@ -2416,7 +2932,7 @@ public actor LXMRouter {
         // write being clobbered by a late-landing `.outbound` write.
         // See the matching comment at processOutbound's
         // PROPAGATED+RESOURCE site for the full race-and-fix narrative.
-        if !isCancelled(messageHash) { try? await database.updateMessageState(id: messageHash, state: .sent) }
+        if !isCancelled(messageHash) { try? await database.markInMailbox(id: messageHash) }
 
         // Notify delegate. We reuse `didConfirmDelivery` for the UI
         // refresh signal — the delegate's job is "this message's state
@@ -2488,6 +3004,85 @@ public actor LXMRouter {
         return true
     }
 
+    /// Whether the route held at `start` is still the one in the table. False
+    /// once it is dropped, also when a better one has taken its place already.
+    private func routeStands(_ destination: Data, since start: Date) async -> Bool {
+        guard let route = await pathTable?.lookup(destinationHash: destination) else { return false }
+        return route.timestamp < start
+    }
+
+    /// Whether there is a route worth dialling after `unansweredRoutes`: over
+    /// another interface, from a newer announce, or from the peer itself. A
+    /// hub's answer over the interface that just failed is most likely the same
+    /// dead route, and repeats the announce that made it. With nothing else
+    /// connected the dead route itself can still be in the table, so there only
+    /// the first two count.
+    private func hasNewRoute(_ destination: Data) async -> Bool {
+        guard let route = await pathTable?.lookup(destinationHash: destination) else { return false }
+        guard let failed = unansweredRoutes[destination] else { return true }
+        return !failed.tried.contains(route.interfaceId) || route.latestEmissionTimestamp > failed.emitted
+            || (route.hopCount <= 1 && !failed.nothingElseUp)
+    }
+
+    /// Whether a direct message that finds no way may go to the mailbox.
+    private func mayUseMailbox(_ message: LXMessage) -> Bool {
+        (message.tryPropagationOnFail || propagationFallback) && message.method == .direct
+            && outboundPropagationNode != nil
+    }
+
+    /// Whether a send failed on this device, before anything went out.
+    static func neverLeft(_ error: Error) -> Bool {
+        switch error {
+        case TransportError.notConnected, TransportError.interfaceNotFound,
+             TransportError.noInterfacesAvailable, TransportError.sendFailed,
+             InterfaceError.notConnected, InterfaceError.sendFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Switch a direct message that asked for it to the propagation node, to
+    /// be tried at once. False, and nothing changed, when it did not ask, is
+    /// not direct, or no node is set. `afterFailure`: a direct try failed, as
+    /// opposed to there being no route to try.
+    func handToPropagation(of hash: Data, afterFailure: Bool = false) -> Bool {
+        guard mayUseMailbox(pendingOutbound[hash: hash]) else { return false }
+        // Too big for the node: it stays direct ("live only") and keeps
+        // waiting for a route instead of being refused by the mailbox.
+        if let limit = propagationPerMessageLimit,
+           let size = pendingOutbound[hash: hash].packed?.count, size > limit {
+            return false
+        }
+        pendingOutbound[hash: hash].method = .propagated
+        if afterFailure {
+            let wait = min(directRests[hash].map { $0.wait * 2 } ?? Self.PATH_REQUEST_WAIT, Self.MAX_PATH_REQUEST_WAIT)
+            directRests[hash] = (wait, Date().addingTimeInterval(wait))
+        }
+        // Persist the switch too (Skywave patch, Hail #183): the later writes
+        // are state-only, so without this the row kept `direct` and a relaunch
+        // read a mailbox send as a direct one still waiting.
+        Task.detached { [database] in
+            try? await database.updateMessageMethod(id: hash, method: .propagated)
+        }
+        pendingOutbound[hash: hash].deliveryAttempts = 0
+        pendingOutbound[hash: hash].maxDeliveryAttempts = nil
+        pendingOutbound[hash: hash].awaitingPath = false
+        pendingOutbound[hash: hash].nextDeliveryAttempt = Date()
+        notifyDeferred(pendingOutbound[hash: hash], attempt: 0, retryIn: 0, reason: Self.HANDED_TO_PROPAGATION)
+        return true
+    }
+
+    /// Whether a message for a mailbox with no path may go direct instead. A
+    /// recipient who announces and can't be linked to always has a path, so
+    /// without a rest the message went back and forth every 15 s, its attempts
+    /// starting over each time, until it was a day old (#387).
+    private func mayGoDirect(_ message: LXMessage) -> Bool {
+        let now = Date()
+        return (directRests[message.hash]?.until ?? now) <= now
+            && (linkBackoff[message.destinationHash] ?? now) <= now
+    }
+
     /// `max_delivery_attempts` when the medium set one — LXMRouter.py:1789-1791.
     func attemptLimit(_ message: LXMessage) -> Int {
         message.maxDeliveryAttempts ?? Self.MAX_DELIVERY_ATTEMPTS
@@ -2527,14 +3122,13 @@ public actor LXMRouter {
         return (wait, limit)
     }
 
-    /// `attemptSchedule`, applied to the queued message at `index`.
-    func scheduleAttempt(at index: Int, towards destinationHash: Data,
+    /// `attemptSchedule`, applied to the queued message.
+    func scheduleAttempt(of hash: Data, towards destinationHash: Data,
                          pathRequest: Bool, floor: TimeInterval = 0) async -> TimeInterval {
         let plan = await attemptSchedule(towards: destinationHash, pathRequest: pathRequest, floor: floor)
-        guard pendingOutbound.indices.contains(index) else { return plan.wait }
-        pendingOutbound[index].nextDeliveryAttempt = Date().addingTimeInterval(plan.wait)
-        pendingOutbound[index].maxDeliveryAttempts = plan.limit
-        if pathRequest { pendingOutbound[index].awaitingPath = true }
+        pendingOutbound[hash: hash].nextDeliveryAttempt = Date().addingTimeInterval(plan.wait)
+        pendingOutbound[hash: hash].maxDeliveryAttempts = plan.limit
+        if pathRequest { pendingOutbound[hash: hash].awaitingPath = true }
         return plan.wait
     }
 
@@ -2590,9 +3184,22 @@ public actor LXMRouter {
         guard let nextAttempt = message.nextDeliveryAttempt else { return true }
         if Date() >= nextAttempt { return true }
         guard message.awaitingPath else { return false }
+        // Mailbox-bound and still without the recipient's keys: what it waits
+        // for is the recipient's announce, not a path to the node it already has.
+        if message.method == .propagated,
+           await recipientIdentity(for: message.destinationHash) == nil {
+            return await hasPath(message.destinationHash)
+        }
+        // Mailbox-bound with no way to the mailbox: a path to the recipient
+        // makes it due, since the pass will then send it direct.
+        if message.method == .propagated, mayGoDirect(message), let node = outboundPropagationNode,
+           await !hasPath(node), await hasPath(message.destinationHash) {
+            return true
+        }
         let target = message.method == .propagated
             ? (outboundPropagationNode ?? message.destinationHash)
             : message.destinationHash
+        if message.method == .direct, unansweredRoutes[target] != nil { return await hasNewRoute(target) }
         return await hasPath(target)
     }
 }
@@ -2615,10 +3222,26 @@ public struct PhysicalStats: Sendable {
     /// Human-readable name of the interface that received this message
     public var receivingInterface: String?
 
-    public init(rssi: Double? = nil, snr: Double? = nil, q: Double? = nil, receivingInterface: String? = nil) {
+    /// Hops the delivering packet took, Reticulum's way: 1 is a neighbour.
+    /// Skywave patch.
+    public var hops: Int?
+
+    public init(rssi: Double? = nil, snr: Double? = nil, q: Double? = nil,
+                receivingInterface: String? = nil, hops: Int? = nil) {
         self.rssi = rssi
         self.snr = snr
         self.q = q
         self.receivingInterface = receivingInterface
+        self.hops = hops
+    }
+}
+
+private extension Array where Element == LXMessage {
+    /// A message known to be queued. Only the pass that has claimed its
+    /// recipient takes it out (`LXMRouter.busyPeers`), so for that pass it is
+    /// here however long a send was suspended; its position may not be.
+    subscript(hash hash: Data) -> LXMessage {
+        get { self[firstIndex { $0.hash == hash }!] }
+        set { self[firstIndex { $0.hash == hash }!] = newValue }
     }
 }

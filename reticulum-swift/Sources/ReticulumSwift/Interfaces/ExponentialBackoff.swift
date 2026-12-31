@@ -48,6 +48,10 @@ public struct ExponentialBackoff: Sendable {
     /// Maximum delay cap (5 minutes default)
     public let maxDelay: TimeInterval
 
+    /// The delay up to which each one doubles. Later ones grow by a quarter, so
+    /// the wait stays in proportion to the time already spent trying.
+    public let doublingLimit: TimeInterval
+
     /// Fraction of delay to use as jitter range (+/- 25% default)
     public let jitterFraction: Double
 
@@ -58,14 +62,17 @@ public struct ExponentialBackoff: Sendable {
     /// - Parameters:
     ///   - baseDelay: Initial delay for attempt 0 (default: 1 second)
     ///   - maxDelay: Maximum delay cap (default: 5 minutes)
+    ///   - doublingLimit: Delay after which growth slows (default: never)
     ///   - jitterFraction: Random variation fraction (default: 0.25 for +/-25%)
     public init(
         baseDelay: TimeInterval = 1.0,
         maxDelay: TimeInterval = 300.0,
+        doublingLimit: TimeInterval = .infinity,
         jitterFraction: Double = 0.25
     ) {
         self.baseDelay = baseDelay
         self.maxDelay = maxDelay
+        self.doublingLimit = doublingLimit
         self.jitterFraction = jitterFraction
     }
 
@@ -73,14 +80,19 @@ public struct ExponentialBackoff: Sendable {
 
     /// Calculate the next delay for a given attempt number.
     ///
-    /// The delay grows exponentially: `2^attempt * baseDelay`, capped at `maxDelay`.
+    /// The delay grows exponentially: `2^attempt * baseDelay`, capped at `maxDelay`,
+    /// and more slowly once it reaches `doublingLimit`.
     /// Random jitter of +/- `jitterFraction` is applied to prevent synchronized retries.
     ///
     /// - Parameter attempt: Zero-based attempt number (0 for first retry)
     /// - Returns: Delay in seconds before next retry attempt
     public func nextDelay(attempt: Int) -> TimeInterval {
         // Calculate exponential delay: 2^attempt * baseDelay
-        let exponential = pow(2.0, Double(attempt)) * baseDelay
+        var exponential = pow(2.0, Double(attempt)) * baseDelay
+        if exponential > doublingLimit {
+            let doublings = log2(doublingLimit / baseDelay).rounded(.down)
+            exponential = pow(2.0, doublings) * baseDelay * pow(1.25, Double(attempt) - doublings)
+        }
 
         // Cap at maximum delay
         let capped = min(exponential, maxDelay)

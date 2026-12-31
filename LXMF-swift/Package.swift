@@ -27,7 +27,9 @@ let package = Package(
         // to change; the manifest was describing a configuration that has never
         // been buildable.
         .macOS(.v14),
-        .iOS(.v17)
+        .iOS(.v17),
+        .tvOS(.v17),
+        .visionOS(.v1)
     ],
     products: [
         .library(

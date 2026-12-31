@@ -81,8 +81,12 @@ public enum BLEMeshConstants {
     // MARK: - Timeouts
 
     public static let reassemblyTimeout: TimeInterval = 30.0
-    public static let handshakeTimeout: TimeInterval = 30.0
+    /// Handshakes run one at a time, so a silent device holds up the next one
+    /// for this long. The identity is normally a connection's first exchange.
+    public static let handshakeTimeout: TimeInterval = 10.0
     public static let connectionTimeout: TimeInterval = 30.0
+    /// Shortest gap between two answers to a peer that names itself again.
+    static let identityAnswerInterval: TimeInterval = 10.0
     public static let zombieTimeout: TimeInterval = 45.0
     public static let zombieCheckInterval: TimeInterval = 15.0
     public static let zombieGracePeriod: TimeInterval = 5.0

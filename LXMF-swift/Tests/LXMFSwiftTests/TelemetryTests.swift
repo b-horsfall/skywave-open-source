@@ -262,6 +262,18 @@ final class TelemetryTests: XCTestCase {
         XCTAssertNil(result, "Should return nil for non-msgpack data")
     }
 
+    /// Sensor bytes can start anywhere in a larger buffer.
+    func testLocationReadsFromUnalignedBytes() throws {
+        func field(_ bytes: Data) -> LXMFMessagePackValue { .binary((Data([0]) + bytes).dropFirst()) }
+        let loc = try XCTUnwrap(LocationTelemetry.fromSensorArray([
+            field(sanFranciscoLatBytes), field(sanFranciscoLonBytes), field(altitudeBytes),
+            field(speedBytes), field(bearingBytes), field(accuracyBytes), .int(1_703_980_800),
+        ]))
+        XCTAssertEqual(loc.latitude, 37.7749, accuracy: 0.000001)
+        XCTAssertEqual(loc.speed, 5.5, accuracy: 0.001)
+        XCTAssertEqual(loc.accuracy, 10.0, accuracy: 0.001)
+    }
+
     func testFieldConstants() {
         XCTAssertEqual(LXMessage.FIELD_TELEMETRY, 0x02)
         XCTAssertEqual(LXMessage.FIELD_TELEMETRY_STREAM, 0x03)

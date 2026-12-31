@@ -215,14 +215,18 @@ unmeasured peers instead of ranking them, and returns the score it ranked on.
 Found in a device diagnostic log: every `[BLE] peer=… rssi=0` line, on every
 sample, across five minutes.
 
-## Every connection is `.full`, so discovery path-request forwarding is dead code
+## Path requests are passed on only for programs sharing this device's connection
 
 **Sites:** `Sources/ReticulumSwift/Transport/ReticulumTransport.swift` —
 `handlePathRequest`, step 3 ("Forward path request to other interfaces").
 `SkywaveKit/Sources/SkywaveKit/Node/NodeService.swift` builds every
 `InterfaceConfig` with `mode: .full` (six sites), and the three spawned child
 types — `AutoInterfacePeer`, `BLEPeerInterface`, `MPCPeerInterface` — hardcode
-`mode: .full` too. Nothing in the app ever sets another mode.
+`mode: .full` too. One connection differs: `IncomingConnections` makes the
+listener that only this device can reach `.gateway`, because Python answers a
+program on its shared instance by asking further afield whatever the mode, and
+without that such a program reaches nobody Hail hasn't already heard from. The
+asker's stamp goes along with the question, since RNS 1.6.2 drops one without it.
 
 **Python reference:** `Interface.DISCOVER_PATHS_FOR = [MODE_ACCESS_POINT,
 MODE_GATEWAY, MODE_ROAMING]`, ported verbatim as
@@ -238,9 +242,9 @@ let receivingMode = receivingInterfaceId.flatMap { getInterfaceMode(for: $0) } ?
 guard TransportConstants.DISCOVER_PATHS_FOR.contains(receivingMode) else { return }
 ```
 
-always returns, in this app, for every path request that reaches it — the
-`nil` fallback is `.full` as well, so even an unattributable request returns.
-Relaying in Skywave is therefore carried by exactly two mechanisms:
+always returns for a path request from another device — the `nil` fallback is
+`.full` as well, so even an unattributable request returns.
+Relaying for other devices is therefore carried by exactly two mechanisms:
 
 1. **announce rebroadcast** (`processAnnounceRetransmissions`), which is why
    the announce path is the one that had to be made outage-tolerant, and
@@ -430,20 +434,84 @@ What that required of `PathTable`, none of which had run before:
   announce can be recorded first; that entry is the fresher observation and is
   kept. `loadPersisted()` is idempotent and awaitable, so the embedding app can
   publish once the table is populated.
-- **Expired rows are deleted at load**, because `cleanup()` only runs from the
-  retransmission loop, which only a transport-enabled node starts.
+- **Expired rows are deleted at load**, because `cleanup()` only sees entries
+  held in memory.
 - **A restored entry is exempt from the interface-priority hold** until this run
   replaces it or a link confirms it. Its interface is often a spawned child from
   the last run that does not exist yet, but it still ranks as its parent, so a
   restored local-network route would otherwise block a fresh equal-hop Internet
   announce until it expired.
-- **WAL, `synchronous=NORMAL`, and a 5 s busy timeout.** One write per accepted
-  announce; and an in-process restart opens a second connection while the first
-  is still checkpointing on close.
+- **WAL, `synchronous=NORMAL`, and a 5 s busy timeout.** An in-process restart
+  opens a second connection while the first is still checkpointing on close.
+- **Changes are saved together**, two seconds after the first of them, on
+  `flush()`, and when the table is released. It was one write per accepted
+  announce or forwarded packet.
 
 A restored entry whose interface has not come back is handled where it is used,
 exactly as before: `send(packet:)` invalidates it, queues the packet and requests
 a path. So restoring can cost one path request, never a misdelivery.
+
+## Table upkeep on a node that doesn't relay
+
+**Site:** `ReticulumTransport.runHousekeeping`, `startHousekeeping`,
+`cleanupLinks`; `PathTable.cleanup(activeInterfaceIds:keepingKeysFor:)`.
+
+**Python reference:** `Transport.jobs`, which runs on every instance.
+
+Three differences:
+
+- **Paths of a missing interface stay** unless this node relays. A path restored
+  at launch names an interface that hasn't come up yet, often a spawned child.
+  `send(packet:)` already deals with one that never does.
+- **An expired entry stays for its keys** until seven days after it was heard.
+  Python keeps keys in `Identity.known_destinations`; here `recall` reads them
+  from the path entry. `lookup` skips an expired entry and `record` treats it as
+  unknown, so it never stands in for a route or in the way of one. That is why
+  `record` accepts an announce it has already seen once the path has expired:
+  Python does too, from its next table cull on.
+- **Clearing a link that never came up doesn't expire the path.** Python does it
+  there. Here whoever gives up on a link calls `unregisterLink` and expires the
+  path at that moment (`LXMRouter.establishLink`), minutes before the link's own
+  timeout, and a path learned since then may be good.
+
+## A route whose interface will not send is dropped
+
+In Python an interface that dies is taken out of `Transport.interfaces`, and its
+paths go with it. A Multipeer peer that iOS has lost can go on reading connected
+here while every send to it throws. The route stayed, so every retry picked the
+same dead connection while another one was up. Seen on a phone: eight tries on
+one dead link over seven and a half minutes.
+
+A send that throws on the interface its route names now expires that route, if
+it still runs over that interface, and asks for another
+(`ReticulumTransport.dropRoute`). It does so only while another interface is
+connected and sends for itself. With nothing else up there is no better route to
+be had, and the one held is good again when its interface is.
+
+`linkNeverAnswered` drops the route behind a link request nobody answered, and
+says whether another connection is up. LXMF-swift uses it to try that one before
+the mailbox.
+
+`linkWouldNotSend` does the same for an open link, and closes it, unless
+something was heard on it in the last five seconds. `initiateLink` no longer
+leaves a pending link behind when its request could not be sent. Nothing sent
+over the network changes.
+
+## A link still being set up
+
+**Site:** `ReticulumTransport.handleLinkProof`, `handleLinkData` (LRRTT);
+`Link.startEstablishmentTimeout`.
+
+**Python reference:** `Link.validate_proof`, `Link.rtt_packet`,
+`Link.__watchdog_job`.
+
+- A proof or LRRTT that doesn't check out is ignored, as in Python, but the link
+  goes on waiting and still takes a good one. Python's `validate_proof` leaves
+  the link in a state where a later proof is not looked at.
+- A link opened to us gets Python's timeout, `ESTABLISHMENT_TIMEOUT_PER_HOP *
+  hops + KEEPALIVE`. A link we open gets the same, where Python allows only the
+  per-hop part: callers here run their own shorter budgets, and this is the
+  backstop for one that went away.
 
 ## Links pinned to a TCP interface are closed when it reconnects
 
@@ -461,6 +529,14 @@ active or pending link whose `attachedInterfaceId` is a `TCPInterface` that has
 just reported `.connected` — which `TCPInterface.transitionState` reports once
 per new socket. RNode interfaces are excluded: the LoRa peer's link is bound to
 its radio, not to our hop to the modem.
+
+A pending link has no `attachedInterfaceId` until its proof arrives, so until
+22 Dec 2026 none was ever closed this way and a mail check begun just before
+the reconnect sat out its 30 s timeout. It now also records the interface its
+request left on (`requestInterfaceId`) and is matched by that. And
+`Link.close` fails the requests still waiting on the link; they used to wait
+out their own timeouts, 120 s for a mailbox sync. Python leaves both to time
+out.
 
 ## The TCP listener drops a client that stops reading, and holds a limited number
 
@@ -498,6 +574,25 @@ Python has neither, and a node that anyone can link to needs both.
 - **A destination may limit its inbound links** (`Destination.maxInboundLinks`,
   nil by default). A link request past the limit is ignored. Skywave sets 16
   on its page host.
+
+- **A link may share an `InboundTransferBudget`** (`Link.setInboundTransferBudget`,
+  nil by default). It refuses a transfer by its advertised size, as Python's
+  LXMF does in `delivery_resource_advertised`, and caps what all its links hold
+  at once. Python spools a split transfer to disk (Resource.py:712) and has no
+  total; this port holds it in memory. A transfer over the size limit gets a
+  reject. One there is no room for now gets silence, so the sender tries again:
+  LXMF gives a rejected message up for good. Python's LXMF limit is 1 MB and
+  Hail's is 100 MB (`LXMRouter.maxDeliveryBytes`). Tests:
+  `InboundTransferBudgetTests`, `InboundDeliveryLimitTests`.
+
+Three things on every link, budget or not:
+
+- A split transfer that grows past the size its first segment advertised is
+  dropped. Python doesn't check.
+- One whose next segment hasn't come after ten minutes is dropped
+  (`Link.inboundAssemblyTimeout`).
+- A resource that arrives whole and fails its hash is concluded as failed, as
+  Python does. It used to stay with the link until the link closed.
 
 ## A file is sent by reading it one segment at a time
 
@@ -564,10 +659,58 @@ Deliberate differences:
 - **An accept that fails keeps the session** unless the router says the
   session is gone (`INVALID_ID`) or closes the waiting accept socket. The
   streams already carried live on that session.
-- **No `synthesize_tunnel`.** This port has no tunnel synthesis on any
-  interface, TCP included.
+- **No `synthesize_tunnel` over I2P.** TCP clients send it (see "Tunnels"
+  below); an I2P stream does not.
 - **Links pinned to the interface are closed when its stream is replaced**, as
   for TCP above.
+
+## Tunnels (`Sources/ReticulumSwift/Transport/TunnelSynthesis.swift`)
+
+A TCP client can send Python's `rnstransport.tunnel.synthesize` packet, so that
+a server gives a returning client its paths back (`Transport.synthesize_tunnel`).
+
+- **The app supplies the packet**, through `TCPInterface.setConnectionPreamble`.
+  It goes out once per connection, before the interface reports connected and
+  so before any announce. Python sends it from `Transport.jobs` when
+  `wants_tunnel` is set.
+- **No `ext_payload`.** RNS 1.6 can append one. RNS 1.5 accepts only the exact
+  176-byte payload, and 1.6 accepts that too, so the shorter form is sent.
+- **The key is not the transport identity.** The caller passes the identity,
+  and Hail derives a separate one for each server.
+- **Client only.** This port ignores the packet when it receives one, and keeps
+  no tunnel table.
+
+## Announces can leave interfaces out
+
+`ReticulumTransport.sendAnnounce(_:excluding:)` skips the named interfaces and
+reports them as `.excluded`. Python has no equivalent. Hail uses it to stay
+inside each server's announce allowance.
+
+## A refused connection is told apart
+
+`TCPTransport` reports `TransportError.connectionRefused` when the server's
+machine turns a connection away, and `connectionWaiting` for everything else.
+`TCPInterface.serverWasDown` says whether that happened between the last
+connection and the present one. Python has no equivalent. Hail uses it to
+announce again to a server that restarted. Tests: `RefusedConnectionTests`.
+
+## Which part a hash belongs to
+
+Python looks for an arriving part in one window from the first gap
+(Resource.py:882-887) and ignores one that isn't there. This port looks from the
+first gap to the end of the hashmap, among the parts still missing, and only
+then at the ones it has. A part from an earlier round, asked for again after a
+timeout, is therefore still taken when it comes. Before, it searched from the
+first part every time. That cost more with each part of a segment, and a part
+whose 4-byte hash equalled an earlier part's was taken for a repeat, so the
+transfer never finished. Tests: `LargeTransferTests`.
+
+## Token padding
+
+`AESCBC` removes the padding itself, with Python's rule (`PKCS7.unpad`): a last
+byte above 16 is refused, and nothing else about the padding is checked.
+CommonCrypto, used on Apple platforms, and CryptoSwift, used elsewhere, each
+have their own idea of bad padding. The HMAC is checked first either way.
 
 ## Resource metadata that fills a segment is refused
 
@@ -709,7 +852,7 @@ The responder itself needed nothing in this package. Where it differs:
   SINGLE data packet delivered to any registered destination that holds private
   keys (`handleRegularData`), so `rnstransport.probe` answers by being
   registered, and so does every other destination Skywave registers. A Python
-  node's `nomadnetwork.node` or `lxst.telephony` destination stays silent to a
+  node's `nomadnetwork.node` destination stays silent to a
   probe; Skywave's answer.
 - **Links are not refused.** Python calls `accepts_links(False)` on the probe
   destination. This port has no such switch, so a link request to it is
@@ -789,3 +932,299 @@ A request asking for 500, and a TCP one asking for 262144, are unchanged.
 Tests: `testAnInboundLinkCannotAskForMoreThanTheInterfaceCarries`,
 `testAnInboundLinkWithinTheInterfaceIsUnchanged`,
 `testClampingKeepsTheModeAndLeavesAnUnsignalledRequestAlone`.
+
+## A request handled before the LRRTT waits for it
+
+**Site:** `Sources/ReticulumSwift/Link/Link+Request.swift` —
+`handleIncomingRequest(requestID:plaintext:)`.
+
+Python drops a request on a link that is not ACTIVE (Link.py, `handle_request`)
+and handles packets in arrival order. This port does not handle them in order,
+so a request sent straight after the LRRTT could be dropped although it arrived
+second. It now waits up to two seconds for the handshake to finish.
+
+The sending half is brought into line with Python: `Link.stateUpdates` reports
+a link as active only once its LRRTT has been sent, as Python calls
+`link_established` after sending it (Link.py, `validate_proof`). Before, a
+request could be sent ahead of the LRRTT, and any peer dropped it.
+Tests: `LinkEstablishedOrderTests`.
+
+## A second Nearby link under a known name doesn't replace the first
+
+The Bluetooth mesh handshake is a bare 16-byte identity, and a Multipeer display
+name is free text. Neither proves anything, so a new link that names a peer we
+already reach no longer takes that peer's place on arrival.
+
+- **Bluetooth** (`LinkContention`). Packets go out on both links. The new one
+  takes over when the old one drops, or has been quiet for 20 s while the new one
+  talks. For two links in the same direction, any traffic counts as the old one
+  talking. For one link each way only keepalives count, because a peer settling
+  the same tie-break may still send packets on both. The tie-break itself is
+  unchanged, and so is every byte on the wire. The Columba source was not
+  available to check against; nothing is asked of the other side that it doesn't
+  already do. Tests: `BLEIdentityClaimTests`.
+- **Multipeer** (`NearbyPeerLinks`). Both links are served until one drops, two
+  per name at most, seven in all.
+
+This keeps a stranger from cutting off a live peer. It does not authenticate the
+stranger, and a peer that is itself silent (suspended in the background, say) can
+still be displaced. Proving identity needs a signed handshake, which is a wire
+change.
+
+Multipeer callbacks are handled in the order they came. A peer that sent data
+but that the session says isn't connected is dropped when a send to it fails,
+and only a real connect brings it back. So is a link that goes back to
+connecting, or whose peer is found again, if it still isn't connected 20 s
+later; that attempt is also cancelled. Before, it stayed registered and every
+retry went to it. Tests: `MPCDeadPeerTests`, `NearbyPeerLinksTests`.
+
+Multipeer sessions now ask for `.optional` encryption instead of `.none`. By
+Apple's definition that prefers encryption and accepts a peer without it, so
+older builds still connect, unencrypted.
+
+## One Multipeer session per Nearby switch-on
+
+A phone that had run Hail for ten hours crashed inside MultipeerConnectivity with
+nine sessions alive where one is expected (#239). The crash was not reproduced,
+so these close the ways a session could be left behind; they are not a proven fix.
+
+- **A Bonjour failure restarts discovery only.** It used to replace the session as
+  well, up to once a minute for as long as Bonjour kept failing, and dropped
+  every connected peer each time.
+- **`disconnect()` is final** for an `MPCInterface`, and takes everything down
+  before its first `await`. A late `connect()` can't bring it back.
+- **Two attaches that overlap leave one interface running.** `addMPCInterface`
+  closes the earlier one, and `removeInterface` no longer deletes an interface
+  added under the same id while the old one was closing.
+- **A disconnected child lets go of the session**, and is not kept when its
+  removal overtook its registration.
+- **One invitation at a time per peer** (`NearbyInvitations`), and repeated
+  failures back off from 2 s to a minute. It used to retry every 2 s, and two
+  could be in flight to the same device.
+
+- **An invitation with no outcome counts as failed** after 35 s and is retried.
+  The framework doesn't always report one.
+- **A dead link is cancelled when it is dropped**, not 20 s later, when the
+  cancel could end the invitation that replaced it.
+- **A link the session lists as connected can be dead**, on both sides, for
+  minutes (seen on two devices, 22 Dec 2026). It is doubted when Hail was away
+  for 20 s or more, when the peer was out of view that long, or when the peer
+  invites us. Unless data comes over it, the session is replaced: never during a
+  transfer (16 kB a second or more), and at most once a minute. Accepted risk: someone
+  nearby who copies a peer's ID can reset idle links this way. They relink.
+- **Coming back to the front** (`returnedToForeground(after:)`) also drops links
+  the session no longer lists and restarts discovery.
+- **The side that doesn't invite does so after 45 s** if the other one hasn't.
+- Every decision not to invite is logged with its reason.
+- **Data from a peer that is still connecting is held** (32 packets at most) and
+  delivered in order when it connects, or after 20 s if it never reports that.
+  A disconnect discards it. `MPCPeerInterface` also keeps packets that come
+  before the transport has registered it; they used to be lost.
+
+- **Calls into `MCSession` run on a queue of their own** (`NearbySession`), never on
+  an actor. While the framework set up one peer, such a call seems to have waited
+  for it, 7 to 10 s and once for good, and Nearby stopped for every device (Night,
+  22 Dec 2026; read from logs and code, no stack trace). Who is connected is kept
+  from the callbacks and checked with the framework, for half a second at most,
+  where a peer it dropped without a callback would matter.
+- **A call that hasn't returned in 20 to 25 s** means the session is stuck. Waiting
+  sends fail and one new session is opened. The more earlier ones still haven't
+  come back, the longer until the next: a minute, then two, up to about half an
+  hour, and none beyond eight. The peer that was being set up is left alone for 2
+  minutes, then 4 and so on, until it connects.
+- **An invitation or an answer that waited its turn is dropped** if the peer has
+  connected meanwhile. Traffic measured while calls were held up doesn't count as
+  idle, so a paused transfer keeps its session.
+- A call that takes a second or more is logged with its name.
+
+`MPCSessionCount` logs each session opened and freed, with the number still in
+memory. Tests: `NearbyInvitationsTests`, `OverlappingRemovalTests`,
+`NearbySessionTests`, and `MPCSessionLifetimeTests`, which needs Apple's framework.
+
+## A direct link keeps its route
+
+`PathTable.record` takes a fresher announce with more hops, as upstream does,
+but while a Bluetooth, Multipeer or local network link straight to that peer is
+up it takes only the contents (ratchet, app data, blob) and keeps the direct
+route. Upstream's rule assumes one announce goes out everywhere with one blob.
+Hail announces to each joining peer separately (#259), so a relayed copy of the
+last one looked newer, and a 5 MB file went through a third device while the
+direct link stood idle (22 Dec 2026). When the link goes down, or the route is
+marked unresponsive or expires, upstream's rule applies again.
+
+An announce over such a link may also be up to 5 s older than the relayed one
+whose route it replaces: a joining peer announces to both a moment apart, and
+either can land first. An expired route counts as unknown, so a relay's answer
+with an announce already seen is used (the same change as in #339).
+
+## The application can hold back the proof of what it could not keep
+
+**Site:** `ReticulumTransport.setOwnerSendsProofs(for:)`, `handleRegularData`;
+`ResourceCallbacks.resourceAssembled`, `Link.handleResourceData`;
+`Resource.makeProof()`.
+
+**Python reference:** `Destination.set_proof_strategy` (`PROVE_NONE`,
+`PROVE_APP`, `PROVE_ALL`) lets the application decide for a packet.
+`Resource.assemble` proves a transfer before the application hears of it, with
+no way to decline.
+
+**Swift change:** a destination whose owner has said it sends its own proofs is
+not proven by the transport. An inbound resource's last segment is proven after
+`resourceAssembled` returns true, which is the default; earlier segments are
+proven at once, as before. False leaves it unproven, which the sender sees as a
+lost proof. Two consequences: a last segment whose metadata cannot be read, or
+that arrives out of order, is no longer proven, and a proof that fails to send
+no longer keeps `resourceConcluded` from being called.
+
+Tests: `ResourceAssembledTests`, and `SaveFailureTests` in LXMF-swift.
+
+## Our own announces report what happened on each interface
+
+`ReticulumTransport.sendAnnounce(_:)` takes the same path as `send(packet:)`
+and returns an `AnnounceSendReport`: sent, queued by the bandwidth cap, not
+connected, filtered or failed, per interface. Python has no equivalent. What
+goes on the wire is unchanged. Tests: `AnnounceSendReportTests`.
+
+## Large transfers keep a fast link full
+
+What goes on the wire is Python's, and either end works with a Python peer or
+an older build. What differs is when it is sent, and only once a link has shown
+it is fast (two rounds above `RATE_FAST`). A radio still gets one round at a
+time, as in Python (Resource.py:907-937).
+
+- **Requests overlap.** Python asks for a window of parts and asks again when
+  all of them have come. A fast link is asked for more when half the window is
+  left. The window doubles for as long as that makes the rounds faster, where
+  Python adds one part a round.
+- **No further ahead than a Python sender can answer.** It serves only the
+  parts from 75 before the last hashmap boundary it was asked about
+  (Resource.py:1057), so nothing is asked for more than 75 parts past the first
+  gap, and the next hashes only when that floor will not pass the gap.
+- **A lost part is asked for as soon as eight later ones have come,** not when
+  the round times out. Transfer deadlines are checked every 250 ms while one is
+  running, and the rate they are worked out from is measured up to the last
+  part. It was measured up to now, so a part lost early in a transfer was never
+  asked for again.
+- **A segment does not wait for the one before it.** Python advertises segment
+  2 when segment 1 is proven, which leaves the line idle for two round trips
+  per megabyte. Up to `SEGMENTS_ON_WIRE` are sent at once here. A Python
+  receiver appends segments to a file as they finish, so the last part of each
+  is held until the one before it is proven, and they can only finish in order.
+- **Only the part that finishes a segment can fail it.** Python handles a
+  link's packets one at a time. Here they overlap, so a late copy from an
+  earlier segment can be turned down while this one is being put together, and
+  that must not end the transfer. Test: `ResourceAssembledTests`.
+- **What one transfer learned about the link starts the next.** Python carries
+  the window over (Resource.py:219-224); this carries the ceiling as well.
+
+`AutoInterface` allows 8192 bytes where Python has 1196, and Multipeer
+Connectivity 16384. Both ends clamp a link to the smaller (see "An inbound link
+request is clamped to the receiving interface"), so a link to Python or an
+older build stays at 1196. Above one Ethernet frame the system splits the
+datagram. A send that finds the system's queue full waits for room; it used to
+throw, and the part was lost.
+
+Tests: `FastTransferTests`, `LargeTransferTests`.
+
+## A link uses the best interface a peer was heard on, and its packet size
+
+Python has no order among interfaces, and none of this applies until the app
+installs one (`PathTable.setInterfacePriority`), apart from the second point.
+
+- **The same announce on a better interface moves the route.** A peer in reach
+  over Bluetooth and Wi-Fi is heard on both. Python, and this port until now,
+  keeps whichever copy came first (`AnnounceHandler.process`,
+  `PathTable.adoptBetterCopy`). The announce has to be the same one, already
+  validated, at no more hops.
+- **A link request asks for the packet size of the interface it leaves by.**
+  Python reads it when the link is created (Link.py `__init__`), which is the
+  same moment there. Here a stamp can take seconds in between, and a request can
+  wait for a new route when the saved one names an interface that is gone. The
+  link ID and the stamp leave these bytes out (`askingForRouteMtu`).
+- **`hasFasterRoute(to:than:)`** tells LXMF that a link could be replaced by one
+  on a better interface.
+- **A link packet over 500 bytes is not broadcast when the link's interface is
+  gone.** The send throws instead. Python never broadcasts one; this port does
+  for small packets.
+
+Tests: `RouteMtuTests`.
+
+## Our own announces wait for the announce airtime limit, and are sent after it
+
+Python never holds back an announce made on this device: only relayed ones
+(`packet.hops > 0`, Transport.py:1825) meet the 2% limit. This port holds both,
+because on a phone's radio our own are most of the announces there are. Until
+now a held one went out only on a relaying device, and only in a second when it
+also had something to relay. `ReticulumTransport` now wakes when the limit
+allows, on every device, and sends one held announce per interface at a time.
+
+A held announce of ours must not get the address blocked. RNS 1.6.2 nodes take
+one an hour per address and forgive five early ones (`AnnounceRateTable`,
+Storage.py), so `AnnounceAllowance` counts ours per interface the same way, and
+a held one that would use the last early place waits until an hour after the
+last accepted one. Announces sent at once are counted but never delayed.
+
+A held announce of ours is dropped, not sent, when a newer one for the same
+address goes out first, when the address is unregistered, and when the interface
+is down as its turn comes, because the app announces again on reconnect. Relayed
+ones still wait out a reconnect, and are dropped when relaying is switched off.
+Tests: `HeldAnnounceTests`.
+
+## A Bluetooth packet may end on any length
+
+A 16-byte write is a peer's identity in the BLE handshake, and both ends drop
+one that comes later. A packet whose last fragment was 16 bytes with its header
+therefore never arrived, and its stale pieces spoiled the packets after it.
+
+- `BLEFragmenter.fragment` never makes one: the fragment before it gives a byte
+  to the last. Any reassembler accepts that, because it joins by sequence.
+- `BLEPeerInterface` and the peripheral handshake in `BLEInterface` recognise
+  one from an older sender by its header (`BLEFragmenter.isLastPiece`).
+- `BLEReassembler` drops a packet that lost a fragment when the next packet's
+  first fragment arrives, instead of dropping the new packet too. That holds
+  whichever fragment was lost, the first included.
+
+Tests: `BLEFragmentationTests`.
+
+## A Bluetooth peer that names itself again gets our identity again
+
+When a peer's app restarts, iOS can keep the Bluetooth link between the two
+phones up, so nothing reports a disconnect. The new process writes its identity on
+a link we already know, and that write was ignored as a repeat. If we send on our
+own outgoing link, the new process has no record of it and drops everything there
+until it gets our identity, so messages waited until the link was rebuilt (Night
+and Day, 24 Dec 2026: 81 to 130 s).
+
+`BLEPeerInterface.answerRepeatedIdentity` writes our identity on that link again,
+at most once in 10 s, because the peer may answer the same way. No wire change.
+Test: `BLEIdentityClaimTests.testAPeerThatNamesItselfAgainHearsOurIdentityAgain`.
+
+The restarted app has also forgotten our announce, so it has no route to us over
+that link and may use a longer one. `BLEInterface` therefore reports a peer that
+names itself again (`onPeerReturned`), and `ReticulumTransport` calls
+`onInterfacePeerSpawned` for it as for a new peer, which is when an app announces.
+The app decides how often. Test: `testAPeerWhoseAppRestartedJoinsAgain`.
+
+## The Bluetooth driver finds a restarted app's service again
+
+When the app on the other iPhone restarts, its old mesh service is removed and the
+new process publishes another one, while the Bluetooth link between the phones can
+stay up. Apple says the characteristics of a changed service can no longer be used.
+The driver never implemented `peripheral(_:didModifyServices:)`, so it went on
+writing to the old ones, without an error.
+
+`CoreBluetoothBLEDriver` now looks the service up again on the same link, carries on
+with the new characteristics and writes our identity, which the new process needs
+before it accepts anything there. The link isn't cancelled, because a lost link puts
+the peer's address on the 60 s back-off. A failed identity write is now logged.
+Android's stand-in for CoreBluetooth doesn't report service changes yet.
+
+## A server that comes back is noticed sooner
+
+Python retries a TCP connection every five seconds. This library doubles the
+wait up to five minutes, to spare a phone's battery and the server. Doubling
+also meant that a server down for two minutes could go unnoticed for more than
+two more. `TCPInterface` now doubles up to 16 seconds and then grows by a
+quarter (`ExponentialBackoff.doublingLimit`), so past the first minutes the wait
+is about a third of the outage so far or less. The five-minute cap and the 25 percent spread are as
+before. Radios keep their own shorter delays. Tests: `ExponentialBackoffTests`.

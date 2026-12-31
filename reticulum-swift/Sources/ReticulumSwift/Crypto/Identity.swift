@@ -590,13 +590,22 @@ public struct Identity {
     public func saveToKeychain(service: String, account: String) throws {
         let privateKeyData = try exportPrivateKeys()
 
-        // Delete any existing item first
-        let deleteQuery: [String: Any] = [
+        // Update in place when there is one already. Deleting first leaves no
+        // identity at all if the add then fails.
+        let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(deleteQuery as CFDictionary)
+        let changes: [String: Any] = [
+            kSecValueData as String: privateKeyData,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        let updated = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else {
+            throw IdentityError.keychainError(status: updated)
+        }
 
         // Add new item
         let addQuery: [String: Any] = [

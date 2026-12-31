@@ -310,6 +310,10 @@ public final class BLETransport: Transport {
                 return
             }
 
+            // This attempt is the deferred one. Bluetooth can be on before the
+            // callback saying so has run, and that callback would otherwise
+            // start a second attempt on top of this one.
+            self.pendingConnect = false
             self.updateState(.connecting)
 
             let isScanOnly = (self.targetDeviceName == nil)
@@ -666,8 +670,26 @@ public final class BLETransport: Transport {
     /// is deliberate (see `handleDisconnectedPeripheral`). One sitting in
     /// `.connecting` with nothing outstanding is stuck, and is what the
     /// supervisor is for.
+    ///
+    /// An attempt waiting for Bluetooth to be switched on counts as waiting
+    /// too. A replacement transport could do nothing sooner, and the
+    /// supervisor's limit is as long as `BLUETOOTH_READY_TIMEOUT`: after a
+    /// suspension both run out together, just as Bluetooth comes back, and
+    /// discarding the transport then discards the attempt that was starting.
+    /// `.poweredOn` is included because the callback that starts the attempt may
+    /// still be queued. In the other states nothing promises a callback, so
+    /// those stay the supervisor's.
     public var hasOutstandingConnect: Bool {
-        bleQueue.sync { peripheral != nil }
+        bleQueue.sync {
+            peripheral != nil
+                || Self.isWaitingForBluetooth(pendingConnect: pendingConnect, bluetooth: centralManager?.state)
+        }
+    }
+
+    /// The rule for the wait described above, apart from CoreBluetooth objects
+    /// so that a test can reach it.
+    static func isWaitingForBluetooth(pendingConnect: Bool, bluetooth: CBManagerState?) -> Bool {
+        pendingConnect && (bluetooth == .poweredOff || bluetooth == .poweredOn)
     }
 
     public func disconnect() {
@@ -726,6 +748,11 @@ public final class BLETransport: Transport {
                         options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
                     )
                 } else if let manager = centralManager {
+                    // The wait for Bluetooth may have run out and published
+                    // `.failed` just before this. The attempt starting here is
+                    // live again, and only `.connecting` gives it a deadline
+                    // and stops a retry from starting another beside it.
+                    if state != .connecting { updateState(.connecting) }
                     // Same two routes as `connect()`, in the same order and for
                     // the same reasons: the remembered peripheral first because
                     // it needs no advertisement, then the scan whose service

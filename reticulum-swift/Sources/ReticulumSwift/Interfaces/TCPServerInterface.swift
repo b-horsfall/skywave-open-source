@@ -361,6 +361,9 @@ public final class TCPServerInterface: NetworkInterface, @unchecked Sendable {
     /// `TCP_PROBE_AFTER`, `TCP_PROBE_INTERVAL`, `TCP_PROBES` and
     /// `TCP_USER_TIMEOUT`), so a client that vanished without closing is
     /// noticed and its interface released instead of being kept for good.
+    /// A config with this host is reachable from this device and nowhere else.
+    public static let loopback = "127.0.0.1"
+
     static func listenerParameters() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.enableKeepalive = true
@@ -458,7 +461,13 @@ public final class TCPServerInterface: NetworkInterface, @unchecked Sendable {
         // reach this listener anyway.
         let l: NWListener
         do {
-            l = try NWListener(using: params, on: port)
+            if config.host == Self.loopback {
+                // The port comes from the endpoint: naming it twice is an error.
+                params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
+                l = try NWListener(using: params)
+            } else {
+                l = try NWListener(using: params, on: port)
+            }
         } catch {
             lock.unlock()
             throw InterfaceError.connectionFailed(underlying: "NWListener init: \(error.localizedDescription)")

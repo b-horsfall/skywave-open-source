@@ -251,6 +251,90 @@ final class RatchetTests: XCTestCase {
         XCTAssertEqual(keys.count, 1, "Tampered file should cause fresh start")
     }
 
+    // MARK: - Unreadable files
+
+    private func setPermissions(_ mode: Int, _ path: String) throws {
+        try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
+    }
+
+    /// A manager with two ratchets saved at `path`.
+    private func savedKeys(at path: String, identity: Identity) async throws -> [Data] {
+        let manager = RatchetManager(storagePath: path, identity: identity)
+        try await manager.loadOrCreate()
+        await manager._setLatestRatchetTime(0)
+        await manager.rotateIfNeeded()
+        return await manager.allRatchetPrivateKeys()
+    }
+
+    func testUnreadableFileIsKeptAndLoadedOnceItCanBeRead() async throws {
+        let identity = Identity()
+        let path = NSTemporaryDirectory() + "ratchet_locked_test_\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let saved = try await savedKeys(at: path, identity: identity)
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+
+        try setPermissions(0, path)
+        try XCTSkipIf((try? Data(contentsOf: URL(fileURLWithPath: path))) != nil, "This user can read any file.")
+
+        let destination = Destination(identity: identity, appName: "test", aspects: ["app"])
+        try await destination.enableRatchets(storagePath: path)
+        let manager = try XCTUnwrap(destination.ratchetManager)
+        await manager._setLatestRatchetTime(0)
+        let rotated = await manager.rotateIfNeeded()
+        XCTAssertFalse(rotated)
+        let announced = await manager.currentRatchetPublicBytes()
+        XCTAssertNil(announced, "Must not announce a key that would replace the saved ones")
+
+        try setPermissions(0o600, path)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), bytes)
+        let keys = await manager.allRatchetPrivateKeys()
+        XCTAssertEqual(keys, saved)
+    }
+
+    func testDamagedFileIsKeptAside() async throws {
+        let identity = Identity()
+        let directory = NSTemporaryDirectory() + "ratchet_damaged_test_\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let path = directory + "/ratchets"
+        let damaged = Data("not ratchets".utf8)
+        try damaged.write(to: URL(fileURLWithPath: path))
+
+        let manager = RatchetManager(storagePath: path, identity: identity)
+        try await manager.loadOrCreate()
+        let count = await manager.count()
+        XCTAssertEqual(count, 1)
+
+        let aside = try FileManager.default.contentsOfDirectory(atPath: directory).filter { $0 != "ratchets" }
+        XCTAssertEqual(aside.count, 1)
+        let kept = try XCTUnwrap(aside.first)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: directory + "/" + kept)), damaged)
+    }
+
+    func testRatchetThatCannotBeSavedIsNotUsed() async throws {
+        let identity = Identity()
+        let directory = NSTemporaryDirectory() + "ratchet_unsaved_test_\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let path = directory + "/ratchets"
+        let manager = RatchetManager(storagePath: path, identity: identity)
+        try await manager.loadOrCreate()
+        let before = await manager.allRatchetPrivateKeys()
+
+        // No directory, so nothing can be written.
+        try FileManager.default.removeItem(atPath: directory)
+        await manager._setLatestRatchetTime(0)
+        let rotated = await manager.rotateIfNeeded()
+        XCTAssertFalse(rotated)
+        let after = await manager.allRatchetPrivateKeys()
+        XCTAssertEqual(after, before)
+
+        // And it rotates as soon as it can save.
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let rotatedLater = await manager.rotateIfNeeded()
+        XCTAssertTrue(rotatedLater)
+    }
+
     // MARK: - Announce Integration
 
     func testAnnounceWithRatchet() throws {

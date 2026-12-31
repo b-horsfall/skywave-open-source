@@ -247,6 +247,10 @@ extension ResourceAdvertisement {
             throw MessagePackError.decodingFailed("Invalid transfer size \(transferSize)")
         }
 
+        guard let flags = UInt8(exactly: try getInt("f")) else {
+            throw MessagePackError.decodingFailed("Out of range: f")
+        }
+
         return ResourceAdvertisement(
             transferSize: transferSize,
             dataSize: try getInt("d"),
@@ -257,7 +261,7 @@ extension ResourceAdvertisement {
             segmentIndex: try getInt("i"),
             totalSegments: try getInt("l"),
             requestId: getOptionalBinary("q"),
-            flags: ResourceFlags(rawValue: UInt8(try getInt("f"))),
+            flags: ResourceFlags(rawValue: flags),
             hashmapChunk: try getBinary("m")
         )
     }

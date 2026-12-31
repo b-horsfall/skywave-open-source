@@ -258,6 +258,18 @@ public enum UDPSocketHelper {
         }
     }
 
+    /// True for the errors that mean "no room right now" and nothing worse.
+    static func isQueueFull(_ code: Int32) -> Bool {
+        code == ENOBUFS || code == EAGAIN || code == EWOULDBLOCK
+    }
+
+    /// Ask for a receive buffer of `bytes`. The system may give less, which is
+    /// not an error.
+    static func setReceiveBuffer(_ socket: Int32, bytes: Int32) {
+        var bytes = bytes
+        _ = setsockopt(socket, SOL_SOCKET, SO_RCVBUF, &bytes, socklen_t(MemoryLayout<Int32>.size))
+    }
+
     /// Receive data from a socket with source address.
     ///
     /// This call blocks until data is available or the socket is closed.
@@ -267,7 +279,7 @@ public enum UDPSocketHelper {
     ///   - maxLength: Maximum bytes to receive
     /// - Returns: Tuple of received data and source IPv6 address (without scope suffix)
     /// - Throws: SocketError.receiveFailed
-    public static func receiveFrom(_ socket: Int32, maxLength: Int = 2048) throws -> (data: Data, address: String, interfaceIndex: UInt32) {
+    public static func receiveFrom(_ socket: Int32, maxLength: Int = 9216) throws -> (data: Data, address: String, interfaceIndex: UInt32) {
         var buffer = [UInt8](repeating: 0, count: maxLength)
         var srcAddr = sockaddr_in6()
         var srcLen = socklen_t(MemoryLayout<sockaddr_in6>.size)

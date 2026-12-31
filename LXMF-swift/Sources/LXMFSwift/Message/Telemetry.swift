@@ -35,19 +35,42 @@ extension LXMessage {
 // MARK: - Sensor IDs
 
 /// Sideband telemetry sensor ID constants.
-public enum TelemetrySensorID: UInt8 {
+///
+/// From Sideband's `Sensor.SID_*` (`sbapp/sideband/sense.py`). Skywave fixed
+/// this table on 26 Oct 2026: it was right for 0x01-0x04 and wrong from 0x05
+/// (it had temperature at 0x05, where Sideband has the physical link), which
+/// was harmless while nothing read those cases. Pinned by
+/// `SidebandTelemetryDecoderTests.testSensorIDsMatchSideband`, so a drift fails
+/// a test rather than showing a pressure reading as a humidity.
+///
+/// There is no 0x0D: Sideband skips it.
+public enum TelemetrySensorID: UInt8, CaseIterable {
     case time = 0x01
     case location = 0x02
     case pressure = 0x03
     case battery = 0x04
-    case temperature = 0x05
-    case humidity = 0x06
-    case magneticField = 0x07
-    case ambientLight = 0x08
-    case gravity = 0x09
-    case angularVelocity = 0x0A
-    case acceleration = 0x0B
-    case proximity = 0x0C
+    case physicalLink = 0x05
+    case acceleration = 0x06
+    case temperature = 0x07
+    case humidity = 0x08
+    case magneticField = 0x09
+    case ambientLight = 0x0A
+    case gravity = 0x0B
+    case angularVelocity = 0x0C
+    case proximity = 0x0E
+    case information = 0x0F
+    case received = 0x10
+    case powerConsumption = 0x11
+    case powerProduction = 0x12
+    case processor = 0x13
+    case ram = 0x14
+    case storage = 0x15
+    case tank = 0x16
+    case fuel = 0x17
+    case lxmfPropagation = 0x18
+    case rnsTransport = 0x19
+    case connectionMap = 0x1A
+    case custom = 0xFF
 }
 
 // MARK: - LocationTelemetry
@@ -134,7 +157,7 @@ public struct LocationTelemetry: Equatable, Sendable {
         let timestamp: Int
         switch array[6] {
         case .int(let i): timestamp = Int(i)
-        case .uint(let u): timestamp = Int(u)
+        case .uint(let u): timestamp = Int(clamping: u)
         default: return nil
         }
 
@@ -171,17 +194,17 @@ public struct LocationTelemetry: Equatable, Sendable {
 
     /// Unpack 4-byte big-endian Data to Int32.
     private static func unpackInt32(_ data: Data) -> Int32 {
-        data.withUnsafeBytes { $0.load(as: Int32.self).bigEndian }
+        data.withUnsafeBytes { $0.loadUnaligned(as: Int32.self).bigEndian }
     }
 
     /// Unpack 4-byte big-endian Data to UInt32.
     private static func unpackUInt32(_ data: Data) -> UInt32 {
-        data.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
+        data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
     }
 
     /// Unpack 2-byte big-endian Data to UInt16.
     private static func unpackUInt16(_ data: Data) -> UInt16 {
-        data.withUnsafeBytes { $0.load(as: UInt16.self).bigEndian }
+        data.withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).bigEndian }
     }
 }
 
@@ -248,7 +271,7 @@ public struct TelemetryPacket: Equatable, Sendable {
         if let timeVal = dict[timeKey] {
             switch timeVal {
             case .int(let i): timestamp = Int(i)
-            case .uint(let u): timestamp = Int(u)
+            case .uint(let u): timestamp = Int(clamping: u)
             default: timestamp = Int(Date().timeIntervalSince1970)
             }
         } else {

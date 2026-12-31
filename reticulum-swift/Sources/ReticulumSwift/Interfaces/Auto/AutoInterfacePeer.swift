@@ -37,8 +37,8 @@ public actor AutoInterfacePeer: @preconcurrency NetworkInterface {
     /// Interface configuration
     public let config: InterfaceConfig
 
-    /// Hardware MTU — matches Python AutoInterface.HW_MTU (inherited by peers)
-    public var hwMtu: Int { 1196 }
+    /// See `AutoInterfaceConstants.hwMTU`.
+    public var hwMtu: Int { AutoInterfaceConstants.hwMTU }
 
     /// Current state (connected while peer is alive)
     public private(set) var state: InterfaceState = .connected
@@ -131,13 +131,27 @@ public actor AutoInterfacePeer: @preconcurrency NetworkInterface {
             throw InterfaceError.notConnected
         }
 
-        try UDPSocketHelper.sendTo(
-            dataSocket,
-            data: data,
-            address: peerAddress,
-            port: dataPort,
-            interfaceIndex: interfaceIndex
-        )
+        // A burst can fill the system's queue faster than the Wi-Fi empties it.
+        // Waiting a moment sends the packet; throwing would lose it, and the
+        // far end would have to notice and ask again.
+        var attempt = 0
+        while true {
+            do {
+                try UDPSocketHelper.sendTo(
+                    dataSocket,
+                    data: data,
+                    address: peerAddress,
+                    port: dataPort,
+                    interfaceIndex: interfaceIndex
+                )
+                break
+            } catch SocketError.sendFailed(let code)
+                where UDPSocketHelper.isQueueFull(code) && attempt < AutoInterfaceConstants.sendRetries {
+                attempt += 1
+                try await Task.sleep(for: AutoInterfaceConstants.sendRetryInterval)
+                guard state == .connected else { throw InterfaceError.notConnected }
+            }
+        }
         traffic?.addSent(data.count)
     }
 

@@ -160,8 +160,8 @@ extension LXMRouter {
         if tickets.contains(where: { TicketBook.stamp(ticket: $0, messageID: message.hash) == stamp }) {
             return true
         }
-        let workblock = LXStamper.stampWorkblock(material: message.hash)
-        return LXStamper.stampValid(stamp: stamp, cost: cost, workblock: workblock)
+        // Fixed-point bound, and the non-expanded workblock too (LXMF fbcb642).
+        return LXStamper.receivedStampValid(stamp: stamp, cost: Double(cost), material: message.hash)
     }
 
     /// A msgpack number as seconds: Python packs `time.time()` as a float,

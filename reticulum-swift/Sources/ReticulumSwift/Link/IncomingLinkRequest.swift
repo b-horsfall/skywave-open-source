@@ -108,7 +108,7 @@ public struct IncomingLinkRequest: Sendable {
 
         // Extract peer's ephemeral public keys
         peerEncryptionPublicKeyBytes = Data(data.prefix(32))
-        peerSigningPublicKeyBytes = Data(data[32..<64])
+        peerSigningPublicKeyBytes = Data(data.dropFirst(32).prefix(32))
 
         do {
             peerEncryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
@@ -155,6 +155,8 @@ public struct IncomingLinkRequest: Sendable {
     public static func decodeSignaling(_ signaling: Data) -> (mtu: UInt32, mode: UInt8) {
         guard signaling.count == 3 else { return (500, 1) }
 
+        let signaling = Data(signaling)  // Indices from zero, whatever came in
+
         // Big-endian: [byte0][byte1][byte2]
         let value = UInt32(signaling[0]) << 16 | UInt32(signaling[1]) << 8 | UInt32(signaling[2])
 
@@ -193,8 +195,16 @@ public struct IncomingLinkRequest: Sendable {
     /// it does not move.
     public static func clampingSignaling(in data: Data, toHardwareMTU hwMtu: Int) -> Data {
         guard data.count == MAX_SIZE else { return data }
-        let (mtu, mode) = decodeSignaling(Data(data.suffix(MTU_SIZE)))
+        let (mtu, _) = decodeSignaling(Data(data.suffix(MTU_SIZE)))
         guard mtu > UInt32(max(hwMtu, 0)) else { return data }
+        return signaling(hwMtu, in: data)
+    }
+
+    /// A link request's payload asking for `hwMtu`, whatever it asked for before.
+    /// The link ID and the stamp leave the signalling out, so neither moves.
+    static func signaling(_ hwMtu: Int, in data: Data) -> Data {
+        guard data.count == MAX_SIZE else { return data }
+        let (_, mode) = decodeSignaling(Data(data.suffix(MTU_SIZE)))
         return Data(data.prefix(ECPUBSIZE)) + encodeSignaling(mtu: UInt32(max(hwMtu, 0)), mode: mode)
     }
 

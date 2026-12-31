@@ -98,6 +98,19 @@ public struct MessageRecord: Codable, FetchableRecord, PersistableRecord {
     /// so they record `true`.
     public var signatureVerified: Bool?
 
+    /// Route, as this device saw it. Skywave patch, local only; see the
+    /// matching properties on `LXMessage`. Nil for rows from before v10.
+    public var hops: Int?
+    public var sentInterface: String?
+    public var sentRelay: Data?
+    public var mailboxNode: Data?
+
+    /// When it was read, in Unix time. Skywave patch, local only. On an
+    /// incoming message, when it was read here; on an outgoing one, when its
+    /// recipient said they read it. Nil for unread, and for rows from before
+    /// v11.
+    public var readAt: Double?
+
     public var packedLxmf: Data
 
     /// Record creation timestamp
@@ -141,6 +154,11 @@ public struct MessageRecord: Codable, FetchableRecord, PersistableRecord {
         // record, and the transcript reported "not recorded" for messages whose
         // signature had in fact been checked.
         case signatureVerified = "signature_verified"
+        case hops
+        case sentInterface = "sent_interface"
+        case sentRelay = "sent_relay"
+        case mailboxNode = "mailbox_node"
+        case readAt = "read_at"
         case packedLxmf = "packed_lxmf"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
@@ -191,6 +209,11 @@ public struct MessageRecord: Codable, FetchableRecord, PersistableRecord {
         self.q = message.q
         self.ratchetId = nil
         self.receivingInterface = message.receivingInterface
+        self.hops = message.hops
+        self.sentInterface = message.sentInterface
+        self.sentRelay = message.sentRelay
+        self.mailboxNode = message.mailboxNode
+        self.readAt = nil  // Written separately, by markIncomingRead and markOutgoingRead
 
         // Extract reply_to from FIELD_APP_DATA (field 0x10)
         if let appData = message.fields?[LXMessage.FIELD_APP_DATA] as? [String: Any],
@@ -231,8 +254,19 @@ public struct MessageRecord: Codable, FetchableRecord, PersistableRecord {
         // Restore incoming flag (unpackFromBytes hardcodes incoming=true)
         message.incoming = incoming
 
+        // The date it is sorted by, not the one the sender wrote, when that was
+        // later than its arrival. The packed bytes and the hash keep theirs.
+        if incoming { message.timestamp = timestamp }
+
         // Restore delivery attempts (prevents infinite retry across restarts)
         message.deliveryAttempts = deliveryAttempts
+
+        // The route is not in the packed bytes, so it comes back from here.
+        message.receivingInterface = receivingInterface
+        message.hops = hops
+        message.sentInterface = sentInterface
+        message.sentRelay = sentRelay
+        message.mailboxNode = mailboxNode
 
         return message
     }
