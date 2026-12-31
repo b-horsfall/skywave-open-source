@@ -226,7 +226,7 @@ public final class BLETransport: Transport {
             self.centralManager = CBCentralManager(
                 delegate: self.delegateWrapper,
                 queue: self.bleQueue,
-                options: [CBCentralManagerOptionRestoreIdentifierKey: restoreIdentifier]
+                options: BluetoothRestoration.options(identifier: restoreIdentifier)
             )
         }
     }
@@ -991,7 +991,7 @@ public final class BLETransport: Transport {
             logger.error("[PROBE] \(name, privacy: .public) has a stale iOS bond — needs re-pairing, not retrying")
             // Into the field log too. The line above it already records the
             // failure, but in CoreBluetooth's words — "Peer removed pairing
-            // information" — which says nothing about whether Skywave will try
+            // information" — which says nothing about whether Hail will try
             // again, and build 19's exported log ends there and never mentions
             // the radio again. This is the line that says the retries have
             // stopped and why, on the only log a tester can actually read.

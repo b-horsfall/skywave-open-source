@@ -6,7 +6,7 @@
 //  PathTablePersistenceTests.swift
 //  ReticulumSwiftTests
 //
-//  The on-disk path table, which Skywave switched on in build 25 after a
+//  The on-disk path table, which Hail switched on in build 25 after a
 //  tester's every route vanished each time iOS relaunched the app. The SQLite
 //  half of PathTable had existed for a long time and had never run in
 //  production, so these pin the behaviour it is now relied on for.
@@ -102,6 +102,34 @@ final class PathTablePersistenceTests: XCTestCase {
         XCTAssertEqual(restored?.nextHop, Data(repeating: 0x20, count: 16))
         XCTAssertEqual(restored?.ratchet, Data(repeating: 0x33, count: 32))
         XCTAssertEqual(restored?.publicKeys, written.publicKeys)
+    }
+
+    /// A row's blobs, as written by this version and by those before it.
+    func testRandomBlobsAreReadFromTheirText() {
+        func read(_ text: String) -> [Data] {
+            Array(text.utf8).withUnsafeBufferPointer { PathTable.decodeRandomBlobs($0) }
+        }
+        XCTAssertEqual(read(#"["00ff","0a1B2c"]"#), [Data([0x00, 0xFF]), Data([0x0A, 0x1B, 0x2C])])
+        XCTAssertEqual(read(#"[ "00ff" , "0a" ]"#), [Data([0x00, 0xFF]), Data([0x0A])])
+        XCTAssertEqual(read("[]"), [])
+        XCTAssertEqual(read(""), [])
+        XCTAssertEqual(read(#"["0"]"#), [])
+        XCTAssertEqual(read(#"["zz"]"#), [])
+        XCTAssertEqual(read(#"["00ff"#), [])
+    }
+
+    func testAFullHistoryOfBlobsSurvivesARelaunch() async throws {
+        let blobs = (0..<64).map { blob(UInt64(1_000 + $0)) }
+        var written = entry(via: "tcp-hub", emitted: 1_000)
+        written.randomBlobs = blobs
+        do {
+            let first = try PathTable(databasePath: databasePath)
+            await first.loadPersisted()
+            await first.record(entry: written)
+            await first.flush()
+        }
+        let restored = await (try reopened()).lookup(destinationHash: destination)
+        XCTAssertEqual(restored?.randomBlobs, blobs)
     }
 
     func testExpiredRoutesAreNotRestoredAndAreDeleted() async throws {

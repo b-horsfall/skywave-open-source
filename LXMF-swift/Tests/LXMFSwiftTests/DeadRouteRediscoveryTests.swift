@@ -10,7 +10,7 @@
 //  is wrong. Python expires the path and asks for a new one
 //  (Transport.py:699-716, LXMRouter.py:2800-2802). This port did neither on a
 //  non-relaying node — survivable while every launch began with an empty path
-//  table, and not once Skywave began restoring it from disk.
+//  table, and not once Hail began restoring it from disk.
 //
 //  Takes one link-establishment budget (12 s for one hop) to run, because it
 //  goes through the real `sendDirect` rather than a helper.

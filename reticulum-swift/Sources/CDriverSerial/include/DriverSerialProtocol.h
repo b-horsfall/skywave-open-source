@@ -5,8 +5,8 @@
 //
 //  DriverSerialProtocol.h
 //
-//  The contract between the Skywave serial driver (a DriverKit extension,
-//  sources in SkywaveSerialDriver/ at the repository root) and the app.
+//  The contract between the Hail serial driver (a DriverKit extension,
+//  sources in HailSerialDriver/ at the repository root) and the app.
 //
 //  This is the only copy. The driver's sources include this file by relative
 //  path, so the two sides cannot drift apart. It must stay plain C with no
@@ -20,7 +20,7 @@
 // The IOService name the app looks up. A DriverKit service is named after the
 // IOUserClass of the personality that matched, so this must equal the driver's
 // class name and the IOUserClass in the driver's Info.plist.
-#define kDriverSerialServiceName "SkywaveSerialDriver"
+#define kDriverSerialServiceName "HailSerialDriver"
 
 // The most bytes one write or one read may carry. 4096 is the size IOKit
 // passes inline as a "structure" argument; anything larger arrives in the

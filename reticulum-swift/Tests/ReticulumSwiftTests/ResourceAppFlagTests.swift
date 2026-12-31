@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Skywave. RNS 1.6 Resource `app_flag` (bit 6), Resource.py:186/262/796/1343.
+// Copyright (c) 2026 Hail. RNS 1.6 Resource `app_flag` (bit 6), Resource.py:186/262/796/1343.
 
 import XCTest
 import CryptoKit

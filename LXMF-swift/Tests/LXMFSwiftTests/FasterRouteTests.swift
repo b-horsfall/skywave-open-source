@@ -146,6 +146,33 @@ final class FasterRouteTests: XCTestCase {
         XCTAssertGreaterThan(phones.fast.largest, 8192, "And in packets of the fast connection's size")
     }
 
+    /// A photo has under 20 s left on Bluetooth, and used to stay there with
+    /// Nearby Wi-Fi up.
+    func testAPhotoMovesToAFasterConnection() async throws {
+        let phones = try await makePhones(slowPause: 40_000_000)
+        await hear(on: "slow", phones.transport, age: 1)
+        let body = try await send(200_000, with: phones)        // under 20 s on the slow one
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        await hear(on: "fast", phones.transport, age: 2)
+
+        let arrived = try await wait(40, for: body, in: phones)
+        XCTAssertTrue(arrived)
+        XCTAssertGreaterThan(phones.fast.largest, 8192)
+    }
+
+    func testWhenATransferIsWorthMoving() {
+        func moves(_ elapsed: TimeInterval, _ sent: Int, _ total: Int, larger: Bool = true) -> Bool {
+            LXMRouter.isWorthMoving(elapsed: elapsed, sent: sent, of: total, toLargerParts: larger)
+        }
+        XCTAssertTrue(moves(6, 0, 100), "Nothing has got through")
+        XCTAssertTrue(moves(6, 30, 100), "A photo with 14 s left")
+        XCTAssertFalse(moves(6, 60, 100), "4 s left")
+        XCTAssertFalse(moves(60, 80, 100), "15 s left of a large file, most of it sent")
+        XCTAssertTrue(moves(60, 50, 100), "A minute left")
+        XCTAssertFalse(moves(6, 30, 100, larger: false), "From the internet to Bluetooth")
+        XCTAssertTrue(moves(10, 30, 100, larger: false), "Over 20 s left, as before")
+    }
+
     /// A link that is up is reused, but not when a better connection is too.
     func testTheNextMessageUsesAFasterConnection() async throws {
         let phones = try await makePhones(slowPause: 0)

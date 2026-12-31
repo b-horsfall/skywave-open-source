@@ -569,6 +569,14 @@ public actor ReticulumTransport {
     /// stayed up: its app restarted, and it has to learn us once more.
     private var onInterfacePeerSpawned: (@Sendable (String) async -> Void)?
 
+    /// Called after an interface is gone, a peer's own or a whole connection.
+    private var onInterfaceRemoved: (@Sendable (String) async -> Void)?
+
+    /// See `onInterfaceRemoved`.
+    public func setOnInterfaceRemoved(_ callback: (@Sendable (String) async -> Void)?) {
+        self.onInterfaceRemoved = callback
+    }
+
     /// Called when any registered interface (or peer-child interface)
     /// transitions to `.connected`. This includes TCP reconnects, RNode
     /// reconnects, and the `.connected` transition of peer-children spawned
@@ -739,6 +747,7 @@ public actor ReticulumTransport {
         announceAllowedAt.removeValue(forKey: id)
         announceAllowances.removeValue(forKey: id)
         nonTransmittingInterfaces.remove(id)
+        await onInterfaceRemoved?(id)
     }
 
     /// Add an AutoInterface with peer lifecycle management.
@@ -1215,12 +1224,17 @@ public actor ReticulumTransport {
         // Material is `destination_hash | ephemeral signing public key` (Link.py `__initiate`).
         var stamped: (encryption: Curve25519.KeyAgreement.PrivateKey, signing: Curve25519.Signing.PrivateKey)?
         if Stamps.stampLinkRequests, let cost = await announcedLinkCost(for: destination.hash), cost > 0 {
+            // The cost is the other side's say-so, and every retry would pay
+            // it again. Refused before any work when it can't be met in time.
+            guard cost <= Stamps.highestLinkCostTried else {
+                logger.notice("Link request to \(destHex, privacy: .public) not tried: it asks for a stamp of cost \(cost, privacy: .public)")
+                throw TransportError.stampGenerationFailed(destinationHash: destination.hash)
+            }
             let signing = Curve25519.Signing.PrivateKey()
             let material = destination.hash + signing.publicKey.rawRepresentation
             let deadline = Date().addingTimeInterval(Stamps.linkStampTimeout)
-            let capped = min(cost, Stamps.linkCostCap)
             let key = await Task.detached(priority: .userInitiated) {
-                Stamps.generateStampedKey(material: material, cost: capped, shouldStop: { Date() > deadline || Task.isCancelled })
+                Stamps.generateStampedKey(material: material, cost: cost, shouldStop: { Date() > deadline || Task.isCancelled })
             }.value
             guard let key, let enc = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: key.privateKey) else {
                 logger.notice("Stamp generation for link request to \(destHex, privacy: .public) timed out or failed")
@@ -2539,6 +2553,9 @@ public actor ReticulumTransport {
         // the resource to be rejected and the link to close prematurely.
         // NOTE: Callbacks should only CONFIGURE the link here (set strategy,
         // handlers). Do NOT send data — encryption keys aren't derived yet.
+        // H2: Track which interface the link came in on. Hail patch: known before
+        // the callback, which shares room between the connections by it.
+        await link.setAttachedInterface(interfaceId)
         if let destCallback = destinationLinkCallbacks[packet.destination] {
             await destCallback(link)
             logger.debug("Pre-configured link \(linkIdHex) with destination callbacks")
@@ -2572,8 +2589,6 @@ public actor ReticulumTransport {
             // it: from a phone next to this one it is back in milliseconds, and
             // it used to find no such link and be dropped.
             try await link.deriveResponderKeys()
-            // H2: Track which interface the link was established on
-            await link.setAttachedInterface(interfaceId)
             activeLinks[incomingRequest.linkId] = link
             // Someone who opens a link and goes quiet doesn't get to keep it.
             await link.startEstablishmentTimeout(
@@ -2933,7 +2948,7 @@ public actor ReticulumTransport {
             // the message arrived correctly.
             //
             // The receiving interface is attached here as the plain-packet
-            // path does (Skywave patch). It is local metadata, not part of
+            // path does (Hail patch). It is local metadata, not part of
             // the wire bytes, so the hashes above are unchanged; without it
             // every DIRECT message arrived with no interface recorded.
             var linkPacket = packet

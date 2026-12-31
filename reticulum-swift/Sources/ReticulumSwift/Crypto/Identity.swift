@@ -36,31 +36,19 @@ public struct Identity {
     public let encryptionPrivateKey: Curve25519.KeyAgreement.PrivateKey?
 
     /// X25519 public key for key agreement
-    /// Stored directly for public-key-only identities
-    private let _encryptionPublicKey: Curve25519.KeyAgreement.PublicKey?
-
-    /// X25519 public key for key agreement
-    public var encryptionPublicKey: Curve25519.KeyAgreement.PublicKey {
-        if let privateKey = encryptionPrivateKey {
-            return privateKey.publicKey
-        }
-        return _encryptionPublicKey!
-    }
+    ///
+    /// Stored for an identity with private keys too. Working it out from the
+    /// private key is a scalar multiplication, and `hash` needs both public
+    /// keys: with that done on every read, comparing a path table of 10,000
+    /// entries with one's own addresses took half a minute of a phone's core.
+    public let encryptionPublicKey: Curve25519.KeyAgreement.PublicKey
 
     /// Ed25519 private key for signing
     /// Nil for public-key-only identities (remote peers)
     public let signingPrivateKey: Curve25519.Signing.PrivateKey?
 
-    /// Stored signing public key for public-key-only identities
-    private let _signingPublicKey: Curve25519.Signing.PublicKey?
-
-    /// Ed25519 public key for signature verification
-    public var signingPublicKey: Curve25519.Signing.PublicKey {
-        if let privateKey = signingPrivateKey {
-            return privateKey.publicKey
-        }
-        return _signingPublicKey!
-    }
+    /// Ed25519 public key for signature verification. Stored, as above.
+    public let signingPublicKey: Curve25519.Signing.PublicKey
 
     /// Whether this identity has private keys (can sign)
     public var hasPrivateKeys: Bool {
@@ -100,10 +88,10 @@ public struct Identity {
     ///
     /// Creates fresh Ed25519 and X25519 keypairs using secure random generation.
     public init() {
-        self.encryptionPrivateKey = Curve25519.KeyAgreement.PrivateKey()
-        self.signingPrivateKey = Curve25519.Signing.PrivateKey()
-        self._encryptionPublicKey = nil
-        self._signingPublicKey = nil
+        self.init(
+            encryptionPrivateKey: Curve25519.KeyAgreement.PrivateKey(),
+            signingPrivateKey: Curve25519.Signing.PrivateKey()
+        )
     }
 
     /// Create identity from existing private keys
@@ -119,8 +107,8 @@ public struct Identity {
     ) {
         self.encryptionPrivateKey = encryptionPrivateKey
         self.signingPrivateKey = signingPrivateKey
-        self._encryptionPublicKey = nil
-        self._signingPublicKey = nil
+        self.encryptionPublicKey = encryptionPrivateKey.publicKey
+        self.signingPublicKey = signingPrivateKey.publicKey
     }
 
     /// Create identity from raw private key bytes (32 bytes each)
@@ -150,14 +138,10 @@ public struct Identity {
             )
         }
 
-        self.encryptionPrivateKey = try Curve25519.KeyAgreement.PrivateKey(
-            rawRepresentation: encryptionPrivateKeyBytes
+        self.init(
+            encryptionPrivateKey: try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: encryptionPrivateKeyBytes),
+            signingPrivateKey: try Curve25519.Signing.PrivateKey(rawRepresentation: signingPrivateKeyBytes)
         )
-        self.signingPrivateKey = try Curve25519.Signing.PrivateKey(
-            rawRepresentation: signingPrivateKeyBytes
-        )
-        self._encryptionPublicKey = nil
-        self._signingPublicKey = nil
     }
 
     /// Create identity from concatenated private key bytes (64 bytes total)
@@ -178,14 +162,10 @@ public struct Identity {
         let encPrivBytes = privateKeyBytes[privateKeyBytes.startIndex..<privateKeyBytes.startIndex + 32]
         let sigPrivBytes = privateKeyBytes[privateKeyBytes.startIndex + 32..<privateKeyBytes.startIndex + 64]
 
-        self.encryptionPrivateKey = try Curve25519.KeyAgreement.PrivateKey(
-            rawRepresentation: encPrivBytes
+        self.init(
+            encryptionPrivateKey: try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: encPrivBytes),
+            signingPrivateKey: try Curve25519.Signing.PrivateKey(rawRepresentation: sigPrivBytes)
         )
-        self.signingPrivateKey = try Curve25519.Signing.PrivateKey(
-            rawRepresentation: sigPrivBytes
-        )
-        self._encryptionPublicKey = nil
-        self._signingPublicKey = nil
     }
 
     /// Create a public-key-only identity from raw public key bytes.
@@ -209,10 +189,10 @@ public struct Identity {
 
         self.encryptionPrivateKey = nil
         self.signingPrivateKey = nil
-        self._encryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
+        self.encryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
             rawRepresentation: encryptionPubBytes
         )
-        self._signingPublicKey = try Curve25519.Signing.PublicKey(
+        self.signingPublicKey = try Curve25519.Signing.PublicKey(
             rawRepresentation: signingPubBytes
         )
     }
@@ -247,10 +227,10 @@ public struct Identity {
 
         self.encryptionPrivateKey = nil
         self.signingPrivateKey = nil
-        self._encryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
+        self.encryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
             rawRepresentation: encryptionPublicKey
         )
-        self._signingPublicKey = try Curve25519.Signing.PublicKey(
+        self.signingPublicKey = try Curve25519.Signing.PublicKey(
             rawRepresentation: signingPublicKey
         )
     }

@@ -98,14 +98,14 @@ public struct MessageRecord: Codable, FetchableRecord, PersistableRecord {
     /// so they record `true`.
     public var signatureVerified: Bool?
 
-    /// Route, as this device saw it. Skywave patch, local only; see the
+    /// Route, as this device saw it. Hail patch, local only; see the
     /// matching properties on `LXMessage`. Nil for rows from before v10.
     public var hops: Int?
     public var sentInterface: String?
     public var sentRelay: Data?
     public var mailboxNode: Data?
 
-    /// When it was read, in Unix time. Skywave patch, local only. On an
+    /// When it was read, in Unix time. Hail patch, local only. On an
     /// incoming message, when it was read here; on an outgoing one, when its
     /// recipient said they read it. Nil for unread, and for rows from before
     /// v11.

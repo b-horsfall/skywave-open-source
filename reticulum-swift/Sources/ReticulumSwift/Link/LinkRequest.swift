@@ -47,17 +47,22 @@ public struct LinkRequest: Sendable {
     /// MTU signaling data (3 bytes)
     public let signaling: Data
 
-    // MARK: - Computed Properties
+    // MARK: - Worked out once
+    //
+    // CryptoKit derives a public key from the private one each time it is asked,
+    // and a link reads its ID for every packet. In a call that was 4.5% of the
+    // processor.
 
     /// Ephemeral X25519 public key for ECDH key agreement
-    public var ephemeralEncryptionPublicKey: Curve25519.KeyAgreement.PublicKey {
-        ephemeralEncryptionPrivateKey.publicKey
-    }
+    public let ephemeralEncryptionPublicKey: Curve25519.KeyAgreement.PublicKey
 
     /// Ephemeral Ed25519 public key
-    public var ephemeralSigningPublicKey: Curve25519.Signing.PublicKey {
-        ephemeralSigningPrivateKey.publicKey
-    }
+    public let ephemeralSigningPublicKey: Curve25519.Signing.PublicKey
+
+    /// LINKREQUEST packet data (67 bytes).
+    ///
+    /// Format: `enc_pubkey(32) || sig_pubkey(32) || signaling(3)`
+    public let requestData: Data
 
     /// Link ID calculated from the LINKREQUEST packet's hashable part.
     ///
@@ -77,10 +82,11 @@ public struct LinkRequest: Sendable {
     /// ```
     /// (raw[0] & 0x0F) + raw[2:]  # masked header byte + dest + context + data
     /// ```
-    public var linkId: Data {
+    public let linkId: Data
+
+    private static func linkId(for destination: Destination, requestData: Data) -> Data {
         // Build the packet to get its raw bytes
-        let pkt = packet()
-        let raw = pkt.encode()
+        let raw = packet(to: destination, requestData: requestData).encode()
 
         // Compute hashable part for HEADER_1:
         // - First byte masked to lower 4 bits
@@ -114,10 +120,10 @@ public struct LinkRequest: Sendable {
         destination: Destination,
         signaling: Data = LinkConstants.DEFAULT_MTU_SIGNALING
     ) {
-        self.destination = destination
-        self.ephemeralEncryptionPrivateKey = Curve25519.KeyAgreement.PrivateKey()
-        self.ephemeralSigningPrivateKey = Curve25519.Signing.PrivateKey()
-        self.signaling = signaling
+        self.init(destination: destination,
+                  ephemeralEncryptionPrivateKey: Curve25519.KeyAgreement.PrivateKey(),
+                  ephemeralSigningPrivateKey: Curve25519.Signing.PrivateKey(),
+                  signaling: signaling)
     }
 
     /// Create a link request with known keys (for testing).
@@ -137,21 +143,13 @@ public struct LinkRequest: Sendable {
         self.ephemeralEncryptionPrivateKey = ephemeralEncryptionPrivateKey
         self.ephemeralSigningPrivateKey = ephemeralSigningPrivateKey
         self.signaling = signaling
+        ephemeralEncryptionPublicKey = ephemeralEncryptionPrivateKey.publicKey
+        ephemeralSigningPublicKey = ephemeralSigningPrivateKey.publicKey
+        requestData = ephemeralEncryptionPublicKey.rawRepresentation + ephemeralSigningPublicKey.rawRepresentation + signaling
+        linkId = Self.linkId(for: destination, requestData: requestData)
     }
 
     // MARK: - Packet Construction
-
-    /// Construct LINKREQUEST packet data (67 bytes).
-    ///
-    /// Format: `enc_pubkey(32) || sig_pubkey(32) || signaling(3)`
-    public var requestData: Data {
-        var data = Data()
-        data.reserveCapacity(67)
-        data.append(ephemeralEncryptionPublicKey.rawRepresentation)  // 32 bytes
-        data.append(ephemeralSigningPublicKey.rawRepresentation)      // 32 bytes
-        data.append(signaling)                                         // 3 bytes
-        return data
-    }
 
     /// Construct complete Packet for sending.
     ///
@@ -165,7 +163,9 @@ public struct LinkRequest: Sendable {
     /// layer would need to wrap this in a HEADER_2 packet.
     ///
     /// - Returns: Packet ready for transmission
-    public func packet() -> Packet {
+    public func packet() -> Packet { Self.packet(to: destination, requestData: requestData) }
+
+    private static func packet(to destination: Destination, requestData: Data) -> Packet {
         let header = PacketHeader(
             headerType: .header1,       // Single-hop direct (no transport address needed)
             hasContext: false,

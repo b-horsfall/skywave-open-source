@@ -192,6 +192,13 @@ final class SignalTests: XCTestCase {
         XCTAssertTrue(again.isEmpty, "the one past the limit was marked too")
     }
 
+    func testIdsWithAPrefixEndWhereTheNextPrefixStarts() {
+        XCTAssertEqual(LXMFDatabase.end(ofPrefix: Data([1, 2])), Data([1, 3]))
+        XCTAssertEqual(LXMFDatabase.end(ofPrefix: Data([1, 255])), Data([2]))
+        let last = LXMFDatabase.end(ofPrefix: Data([255, 255]))
+        XCTAssertTrue(Data(repeating: 255, count: 32).lexicographicallyPrecedes(last))
+    }
+
     func testAReceiptMarksOnlyWhatWasSentToTheReader() async throws {
         let (router, _) = try await makeRouter()
         let database = await router.database

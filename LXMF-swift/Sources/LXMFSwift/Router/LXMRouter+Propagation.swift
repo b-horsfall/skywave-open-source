@@ -229,7 +229,13 @@ extension LXMRouter {
         // for why this is necessary and how it mirrors python's
         // `link.for_lxmessage` back-pointer.)
         let inFlightHash = message.hash
+        let uploadLink = await link.linkId
+        uploadLinks = uploadLinks.filter { pendingPropagationSends.contains($0.key) }
+        uploadLinks[inFlightHash] = uploadLink
+        acceptedUploads.removeAll { $0.hash == inFlightHash }
+        refusedInFlight.remove(inFlightHash)
         pendingPropagationSends.append(inFlightHash)
+        let refusedBefore = refusedStamps.contains(inFlightHash)
 
         // Send based on size (Python: LINK_PACKET_MAX_CONTENT = RNS.Link.MDU = 431)
         if propagationPayload.count <= LXMFConstants.LINK_PACKET_MDU {
@@ -290,7 +296,8 @@ extension LXMRouter {
             }
 
             pendingPropagationSends.removeAll { $0 == inFlightHash }
-            if proved {
+            // Some mailboxes prove the packet they are refusing.
+            if proved, refusedBefore || !refusedStamps.contains(inFlightHash) {
                 // Python `__mark_propagated` flips state to SENT (LXMessage.py:570).
                 message.state = .sent
                 notifyUpdate(message)
@@ -481,9 +488,15 @@ extension LXMRouter {
         // dead-parameter for `handlePropagationSignalingPacket`
         // anyway (the body doesn't reference it), so dropping the
         // capture is both cycle-safe and signature-cleaner.
+        // Its id is enough to tell whose upload a refusal is about.
+        let linkId = await link.linkId
         await link.setPacketCallback { [weak self] data, _ in
             guard let self = self else { return }
-            await self.handlePropagationSignalingPacket(data)
+            await self.handlePropagationSignalingPacket(data, link: linkId)
+        }
+        await link.setCloseCallback { [weak self] reason in
+            guard reason == .destinationClosed else { return }
+            await self?.mailboxClosedLink(linkId)
         }
 
         propLogger.error("[PROP_LINK] Link initiated, waiting for active state...")
@@ -526,7 +539,12 @@ extension LXMRouter {
     /// through this propagation node is the most likely target. We
     /// scan `pendingOutbound` for the topmost message that's
     /// `.propagated` AND `.sending` and reject that one.
-    func handlePropagationSignalingPacket(_ data: Data) async {
+    ///
+    /// `link` is the connection it came over. A refusal is only ever about an
+    /// upload made over the same one, and it can come after the mailbox
+    /// acknowledged a large message: that says the bytes arrived, and the
+    /// stamp is checked next.
+    func handlePropagationSignalingPacket(_ data: Data, link: Data? = nil) async {
         do {
             let unpacked = try unpackLXMF(data)
             guard case .array(let elements) = unpacked,
@@ -571,11 +589,28 @@ extension LXMRouter {
                 // earlier `popLast()` here — LIFO semantics that would
                 // mis-attribute the rejection to the most-recent send
                 // when two propagated messages are concurrently in-flight.
-                guard !pendingPropagationSends.isEmpty else {
-                    propLogger.warning("[PROP_SIGNAL] ERROR_INVALID_STAMP received but pendingPropagationSends is empty")
+                //
+                // Only uploads made over the link it came on count. Those the
+                // mailbox has already acknowledged are older than any still
+                // in flight, so the oldest of them is the one refused.
+                if await takeBackAccepted(over: link) { return }
+                guard let index = pendingPropagationSends.firstIndex(where: {
+                    link == nil || uploadLinks[$0] == nil || uploadLinks[$0] == link
+                }) else {
+                    propLogger.warning("[PROP_SIGNAL] ERROR_INVALID_STAMP matches no upload over this link")
                     return
                 }
-                let inFlightHash = pendingPropagationSends.removeFirst()
+                let inFlightHash = pendingPropagationSends.remove(at: index)
+                // The cost this device knew may be out of date, so the first
+                // refusal asks for the mailbox's announce and leaves the
+                // message to its next try, which makes a new stamp.
+                if refusedStamps.insert(inFlightHash).inserted {
+                    refusedInFlight.insert(inFlightHash)
+                    mailboxCopies.removeAll { $0.hash == inFlightHash }
+                    if let node = outboundPropagationNode { requestPath(node, automated: true) }
+                    return
+                }
+                refusedStamps.remove(inFlightHash)
                 // Mark in the rejections set so the small-packet branch
                 // of `sendPropagated`, when it resumes from
                 // `waitForPacketProof`, observes the rejection and
@@ -632,6 +667,73 @@ extension LXMRouter {
         } catch {
             propLogger.error("[PROP_SIGNAL] msgpack decode failed: \(error.localizedDescription)")
         }
+    }
+
+    /// The mailbox refused something it had acknowledged over this link, by
+    /// saying so or by closing the link right after. False when it had
+    /// acknowledged nothing there lately.
+    ///
+    /// A second refusal of the same message is final. The mailbox closes the
+    /// link as it refuses, so whatever it had not checked yet is gone too and
+    /// goes again. Should it have kept one of them, the recipient drops the
+    /// second copy.
+    ///
+    /// It doesn't say which one it refused. With several there, none is given
+    /// up for it: each has one refusal more against it and goes again. Only the
+    /// newest is, once that has happened to it twice before, or a bad message
+    /// with good ones around it would go round for ever. The newest because
+    /// they go one at a time: the mailbox has mostly closed the link over an
+    /// earlier one before the next is in.
+    func takeBackAccepted(over link: Data?) async -> Bool {
+        let oldest = Date().addingTimeInterval(-Self.STAMP_CHECK_WINDOW)
+        acceptedUploads.removeAll { $0.at < oldest }
+        let taken = acceptedUploads.filter { link == nil || $0.link == link }
+        guard let refused = taken.last else { return false }
+        let isFinal = refused.refusedBefore && (taken.count == 1 || refused.sharedRefusals >= 2)
+        acceptedUploads.removeAll { upload in taken.contains { $0.hash == upload.hash } }
+        // One still waiting for its answer won't get it over this link, and
+        // may be the one refused: its next try makes a new stamp.
+        mailboxCopies.removeAll { copy in
+            pendingPropagationSends.contains(copy.hash) && (link == nil || uploadLinks[copy.hash] == link)
+        }
+        if let node = outboundPropagationNode { requestPath(node, automated: true) }
+        for upload in isFinal ? taken.dropLast() : taken[...] {
+            refusedStamps.insert(upload.hash)
+            sharedRefusals[upload.hash] = upload.sharedRefusals + (taken.count > 1 ? 1 : 0)
+            await sendToMailboxAgain(upload.hash)
+        }
+        guard isFinal else { return true }
+        if !isCancelled(refused.hash) { try? await database.updateMessageState(id: refused.hash, state: .rejected) }
+        if let message = try? await database.getMessage(id: refused.hash), message.state == .rejected {
+            notifyFailure(message, reason: .stampValidationFailed)
+        }
+        return true
+    }
+
+    /// A stock mailbox says nothing when it refuses a large message. It closes
+    /// the link, which it leaves open otherwise.
+    func mailboxClosedLink(_ link: Data) async {
+        closedUploadLinks = closedUploadLinks.suffix(7) + [link]
+        _ = await takeBackAccepted(over: link)
+    }
+
+    /// Queue a message that read as in the mailbox, and is not, once more.
+    func sendToMailboxAgain(_ hash: Data) async {
+        guard !isCancelled(hash) else { return }
+        do {
+            try await database.updateMessageState(id: hash, state: .outbound)
+            // Not one whose recipient has signed for it since.
+            guard var message = try await database.getMessage(id: hash), message.state == .outbound,
+                  !isCancelled(hash), !pendingOutbound.contains(where: { $0.hash == hash }) else { return }
+            // Long enough for the mailbox's announce to bring its price.
+            message.nextDeliveryAttempt = Date().addingTimeInterval(Self.PATH_REQUEST_WAIT)
+            pendingOutbound.append(message)
+            notifyUpdate(message)
+            propLogger.info("The mailbox refused \(hash.prefix(8).map { String(format: "%02x", $0) }.joined()) after acknowledging it; sending it again")
+        } catch {
+            propLogger.error("Could not queue a refused message again: \(error.localizedDescription)")
+        }
+        kickOutbound()
     }
 
     /// Wait for propagation link to become active with timeout.

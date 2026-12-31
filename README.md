@@ -2,7 +2,7 @@
 
 Hail is a private messenger for Apple devices, built on [Reticulum](https://reticulum.network) and made by Horsfall Labs LLC. It was called Skywave until December 2026, which is why this repository has that name. This repository publishes the source of the open-source parts of Hail that we changed or build from source, as their licenses require. The rest of the Hail app is not open source.
 
-This is the source in **Hail 1.0, Build 59**. Each published build has its own commit, named for the build.
+This is the source in **Hail 1.0, Build 62**. Each published build has its own commit, named for the build.
 
 ## What's here
 

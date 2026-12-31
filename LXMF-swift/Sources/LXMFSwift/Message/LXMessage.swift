@@ -158,7 +158,7 @@ public struct LXMessage {
     /// Human-readable name of the interface that received this message
     public var receivingInterface: String?
 
-    // MARK: Route (Skywave patch, local only)
+    // MARK: Route (Hail patch, local only)
     //
     // What this device saw of the route, recorded where it happened and never
     // sent anywhere. None of it is in the packed message, so nothing about the

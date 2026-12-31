@@ -141,6 +141,25 @@ final class DependableDeliveryTests: XCTestCase {
         XCTAssertEqual(queued, 2)
     }
 
+    // MARK: - Closed after a send that failed
+
+    /// What earlier builds left behind: a try that failed was stored as
+    /// `.sending`, and after a relaunch nothing looked at it again.
+    func testMessagesAlreadyStrandedAreSentOrFailed() async throws {
+        let recent = try await store("this morning", .sending, age: 3600)
+        let old = try await store("last week", .sending, age: 7 * 24 * 3600)
+        let theirs = try await store("from them", .sending, age: 60)
+        try execute("UPDATE messages SET incoming = 1 WHERE message_id = \(hex(theirs.hash))")
+        try execute("UPDATE messages SET delivery_attempts = 99")
+
+        let (router, _, _) = try await makeRouter(carrier: false)
+        let queued = await router.pendingOutbound
+        XCTAssertEqual(queued.map(\.hash), [recent.hash])
+        XCTAssertEqual(queued.first?.deliveryAttempts, LXMRouter.MAX_DELIVERY_ATTEMPTS - 1, "it gets one more try")
+        let states = try await [savedState(recent.hash), savedState(old.hash), savedState(theirs.hash)]
+        XCTAssertEqual(states, [.outbound, .failed, .sending])
+    }
+
     // MARK: - Closed before the proof came (#298)
 
     func testAMessageSentWithoutProofGoesAgainAfterARelaunch() async throws {

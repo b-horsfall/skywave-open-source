@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Skywave. LXMF 1.3.0 wire changes: fractional stamp costs in
+// Copyright (c) 2026 Hail. LXMF 1.3.0 wire changes: fractional stamp costs in
 // announces, fixed-point stamp validity, non-expanded workblock acceptance.
 // Every hex vector below was produced by Python LXMF 1.3.0 / RNS 1.6.0.
 

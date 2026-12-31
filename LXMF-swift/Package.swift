@@ -14,7 +14,7 @@ let package = Package(
         // macOS 14 / iOS 17 is the floor SWCompression imposes, not a
         // preference. Declaring v13/v16 while depending on a product that
         // requires v14/v17 compiles only when something *else* raises the
-        // effective floor — which SkywaveKit (macOS 15 / iOS 18) does, so the
+        // effective floor — which HailKit (macOS 15 / iOS 18) does, so the
         // library built fine as a dependency and the 118 tests in this package
         // could not be built at all:
         //
@@ -43,7 +43,7 @@ let package = Package(
         // link DATA send with python parity. Floor must be ≥ 0.3.0
         // because LXMF-swift now uses the new `sendLinkData(packet:)`
         // signature; an older reticulum-swift would not compile.
-        // Vendored: `path:`, not `url:`. SkywaveKit already depends on
+        // Vendored: `path:`, not `url:`. HailKit already depends on
         // ../reticulum-swift by path, and SwiftPM resolves packages by
         // *identity* — so a URL here declared a second source for the identity
         // `reticulum-swift` and the build warned "Conflicting identity ...

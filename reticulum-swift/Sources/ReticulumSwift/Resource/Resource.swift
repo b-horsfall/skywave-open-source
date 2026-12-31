@@ -247,6 +247,10 @@ public actor Resource {
     /// nor refused. It can't take the transfer now, or it isn't hearing us.
     public private(set) var offerWentUnanswered = false
 
+    /// The link closed while this was still waiting for its turn on it, so the
+    /// receiver was never asked. See `Link.sendResource`.
+    public private(set) var neverOffered = false
+
     /// And a smaller one again for the proof; Python sets it to 3 outright
     /// (Resource.py:1083).
     private var proofRetriesLeft: Int = ResourceConstants.PROOF_RETRY_LIMIT
@@ -2044,8 +2048,15 @@ public actor Resource {
     /// There is no longer a link to send one on, and Python's `link_closed`
     /// path reaches `cancel()` with `link.status != ACTIVE`, which skips the
     /// send for the same reason (Resource.py:1104/1111).
-    public func concludeLinkClosed() {
+    ///
+    /// - Parameter behindSilence: The transfer ahead of this one on the link
+    ///   met silence, and this one would have.
+    public func concludeLinkClosed(behindSilence: Bool = false) {
         guard !state.isTerminal else { return }
+        if state == .queued {
+            neverOffered = true
+            if behindSilence { offerWentUnanswered = true }
+        }
         try? transitionState(to: .failed)
     }
 

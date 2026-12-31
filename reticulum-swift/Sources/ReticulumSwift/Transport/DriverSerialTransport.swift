@@ -7,7 +7,7 @@
 //  ReticulumSwift
 //
 //  An RNode on a USB cable, on a system that has no serial ports: the bytes
-//  go through Skywave's own DriverKit driver instead of a device node.
+//  go through Hail's own DriverKit driver instead of a device node.
 //
 
 // Not `#if canImport(IOKit)`: the iOS SDK has IOKit's headers but no module
@@ -23,7 +23,7 @@ import OSLog
 ///
 /// iPadOS hands out no `/dev/cu.*` nodes, so `SerialTransport` cannot reach a
 /// radio there. An M-series iPad can instead load a DriverKit driver shipped
-/// inside the app (sources in `SkywaveSerialDriver/` at the repository root).
+/// inside the app (sources in `HailSerialDriver/` at the repository root).
 /// That driver claims the radio's USB serial interface and offers a byte pipe;
 /// this is the app's end of the pipe.
 ///

@@ -114,12 +114,16 @@ public final class RNodeRadioStats: @unchecked Sendable {
     /// number presented as live is the same failure as a fabricated one.
     public static let freshness: TimeInterval = 6
 
+    /// The battery and the board temperature come every fifth second (firmware
+    /// `PMU_R_INTERVAL`), later when the radio is busy. This rides out a missed one.
+    public static let slowFreshness: TimeInterval = 15
+
     private var signalAt: Date?
     private var batteryAt: Date?
     private var channelAt: Date?
 
-    private func fresh<T>(_ value: T?, _ stamp: Date?) -> T? {
-        guard let value, let stamp, Date().timeIntervalSince(stamp) < Self.freshness else { return nil }
+    private func fresh<T>(_ value: T?, _ stamp: Date?, within limit: TimeInterval = RNodeRadioStats.freshness) -> T? {
+        guard let value, let stamp, Date().timeIntervalSince(stamp) < limit else { return nil }
         return value
     }
 
@@ -176,14 +180,19 @@ public final class RNodeRadioStats: @unchecked Sendable {
     /// Signal-to-noise ratio of the last packet received, in dB.
     public var snr: Double? { lock.withLock { fresh(_snr, signalAt) } }
     /// Battery charge 0...100, or nil on a radio with no battery reporting.
-    public var batteryPercent: Double? { lock.withLock { fresh(_batteryPercent, batteryAt) } }
+    public var batteryPercent: Double? { lock.withLock { fresh(_batteryPercent, batteryAt, within: Self.slowFreshness) } }
     /// The radio's own battery state byte, unmapped.
     ///
     /// Deliberately not a `Bool`. The firmware reports four states and the
     /// mapping is unverified against it — see `handleCmdStatBat`. A charging
     /// indicator that is inverted is worse than no indicator, so this stays raw
     /// until somebody can confirm it with a radio on a cable.
-    public var batteryRawState: UInt8? { lock.withLock { fresh(_batteryRawState, batteryAt) } }
+    public var batteryRawState: UInt8? { lock.withLock { fresh(_batteryRawState, batteryAt, within: Self.slowFreshness) } }
+    /// The radio has sent channel reports, one a second, for half a minute and
+    /// no battery report among them. Firmware for some boards has none to send
+    /// (`HAS_PMU false`: the T1000-E's, and any board without a battery meter).
+    public var reportsNoBattery: Bool { lock.withLock { batteryAt == nil && channelReports >= 30 } }
+    private var channelReports = 0
     /// Share of the last short window spent transmitting, 0...100.
     public var airtimeShort: Double? { lock.withLock { fresh(_airtimeShort, channelAt) } }
     /// Share of the last long window spent transmitting, 0...100.
@@ -254,7 +263,7 @@ public final class RNodeRadioStats: @unchecked Sendable {
 
     /// The radio's board temperature in °C. Only boards with a power chip
     /// send it, alongside the battery; nil everywhere else.
-    public var temperature: Double? { lock.withLock { fresh(_temperature, temperatureAt) } }
+    public var temperature: Double? { lock.withLock { fresh(_temperature, temperatureAt, within: Self.slowFreshness) } }
 
     /// Sent only when the band changes, so it isn't expired: the last one
     /// stands until the next, and `contentionAt` says how old it is.
@@ -301,6 +310,7 @@ public final class RNodeRadioStats: @unchecked Sendable {
             _noiseFloor = noiseFloor
             _interference = interference
             channelAt = Date()
+            channelReports += 1
         }
     }
 
@@ -316,6 +326,7 @@ public final class RNodeRadioStats: @unchecked Sendable {
             _bytesSent = 0; _bytesReceived = 0; _firmwareVersion = nil
             _history = []
             signalAt = nil; batteryAt = nil; channelAt = nil
+            channelReports = 0
         }
     }
 }

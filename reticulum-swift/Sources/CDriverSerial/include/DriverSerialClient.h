@@ -5,7 +5,7 @@
 //
 //  DriverSerialClient.h
 //
-//  The app's end of the Skywave serial driver's user client.
+//  The app's end of the Hail serial driver's user client.
 //
 //  This is C rather than Swift for one reason: the iOS SDK ships IOKit's
 //  headers but no module map for them, so `import IOKit` does not exist for an

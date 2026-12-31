@@ -199,7 +199,7 @@ let package = Package(
 
         // Swift cannot call C variadic functions, and every libopus encoder
         // setting goes through the variadic `opus_encoder_ctl`. These are the
-        // fixed-arity functions that make the few settings Skywave uses
+        // fixed-arity functions that make the few settings Hail uses
         // reachable. They are written against `opus_defines.h`.
         .target(
             name: "OpusControl",

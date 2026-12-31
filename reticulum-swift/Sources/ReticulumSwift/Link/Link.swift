@@ -274,6 +274,21 @@ public actor Link {
     /// Outbound resources indexed by resource hash
     private var outboundResources: [Data: Resource] = [:]
 
+    /// The transfer whose turn it is, named by its head. One at a time, as
+    /// Python sends them (`Resource.__advertise_job` waits for
+    /// `link.ready_for_new_resource()`): its receiver hands every part to every
+    /// transfer on the link, and one that has just been proven falls back to
+    /// "transferring" and is never delivered.
+    private var currentTransfer: Resource?
+
+    /// Transfers built and waiting for that one to end, first come first
+    /// served. They are in `outboundResources` too, `.queued`, where no
+    /// deadline runs.
+    private var waitingTransfers: [Data] = []
+
+    /// The last offer got no answer, so neither would those behind it.
+    private var lastOfferUnanswered = false
+
     /// Inbound resources indexed by resource hash
     private var inboundResources: [Data: Resource] = [:]
 
@@ -1291,6 +1306,7 @@ public actor Link {
     /// One pass. False when there is nothing left to watch.
     private func sweepWhileTransferring() async -> Bool {
         await sweepResourceDeadlines()
+        if await currentTransfer?.state.isTerminal ?? true { await offerNextTransfer() }
         if state.isEstablished, !(outboundResources.isEmpty && inboundResources.isEmpty) { return true }
         resourceSweepTask = nil
         return false
@@ -1336,7 +1352,7 @@ public actor Link {
             // attachment over a megabyte.
             let toConclude = dropOutboundTransfer(of: hash) ?? resource
             await toConclude.concludeLinkClosed()
-            await resourceCallbacks?.resourceConcluded(toConclude)
+            await concludeOutbound(toConclude)
         }
 
         for (hash, resource) in inboundResources {
@@ -1361,6 +1377,40 @@ public actor Link {
 
         await dropStaleAssemblies(now: now)
         updateInboundHeld()
+    }
+
+    /// Report the end of an outbound transfer, and give the next one its turn.
+    ///
+    /// Reported first: a listener that closes the link over it leaves nothing
+    /// to offer.
+    private func concludeOutbound(_ head: Resource) async {
+        lastOfferUnanswered = await head.offerWentUnanswered
+        await resourceCallbacks?.resourceConcluded(head)
+        guard currentTransfer === head || currentTransfer == nil else { return }
+        currentTransfer = nil
+        await offerNextTransfer()
+    }
+
+    /// Advertise the transfer that has waited longest, once none is running.
+    private func offerNextTransfer() async {
+        if let currentTransfer, await !currentTransfer.state.isTerminal { return }
+        while state.isEstablished, !waitingTransfers.isEmpty {
+            let hash = waitingTransfers.removeFirst()
+            guard let resource = outboundResources[hash] else { continue }
+            currentTransfer = resource
+            do {
+                try await resource.sendAdvertisement(linkMDU: LinkConstants.LINK_MDU)
+                return
+            } catch {
+                linkLogger.error("Advertising a waiting resource failed: \(error, privacy: .public); concluding it")
+                outboundResources.removeValue(forKey: hash)
+                outboundSegmentChains.removeValue(forKey: hash)
+                await resource.concludeLinkClosed()
+                await resourceCallbacks?.resourceConcluded(resource)
+                guard currentTransfer === resource else { return }
+                currentTransfer = nil
+            }
+        }
     }
 
     /// Forget every segment of the split transfer that `hash` belongs to.
@@ -1527,6 +1577,9 @@ public actor Link {
         }
 
         outboundResources.removeAll()
+        waitingTransfers.removeAll()
+        currentTransfer = nil
+        let behindSilence = lastOfferUnanswered
         inboundResources.removeAll()
         outboundSegmentChains.removeAll()
         upcomingSegments.values.forEach { $0.task.cancel() }
@@ -1545,7 +1598,7 @@ public actor Link {
             let callbacks = resourceCallbacks
             Task {
                 for resource in stranded {
-                    await resource.concludeLinkClosed()
+                    await resource.concludeLinkClosed(behindSilence: behindSilence)
                     await callbacks?.resourceConcluded(resource)
                 }
             }
@@ -1855,6 +1908,15 @@ public actor Link {
             )
         }
 
+        startResourceSweep()
+        // Another transfer has the link: this one is offered when it ends.
+        guard currentTransfer == nil, waitingTransfers.isEmpty else {
+            waitingTransfers.append(hash)
+            linkLogger.info("Resource \(hashHex, privacy: .public) waits its turn, \(self.waitingTransfers.count, privacy: .public) waiting")
+            return resource
+        }
+        currentTransfer = resource
+
         // Inserted, then advertised — and a throw in between strands the whole
         // transfer, exactly as it did mid-chain in `advanceSegmentChain`.
         //
@@ -1873,7 +1935,6 @@ public actor Link {
         // resource that times out, and it is what lets LXMF's
         // `handleOutboundResourceFailed` see the conclusion on the first attempt
         // rather than the eighth.
-        startResourceSweep()
         do {
             try await resource.sendAdvertisement(linkMDU: LinkConstants.LINK_MDU)
         } catch {
@@ -1881,7 +1942,7 @@ public actor Link {
             outboundResources.removeValue(forKey: hash)
             outboundSegmentChains.removeValue(forKey: hash)
             await resource.concludeLinkClosed()
-            await resourceCallbacks?.resourceConcluded(resource)
+            await concludeOutbound(resource)
             throw error
         }
         linkLogger.info("Advertisement sent for resource \(hashHex, privacy: .public)")
@@ -2049,7 +2110,7 @@ public actor Link {
             linkLogger.error("Preparing segment \(nextIndex, privacy: .public)/\(chain.totalSegments, privacy: .public) failed: \(error, privacy: .public); concluding the transfer head")
             outboundResources.removeValue(forKey: chain.originalHash)
             await chain.head.concludeLinkClosed()
-            await resourceCallbacks?.resourceConcluded(chain.head)
+            await concludeOutbound(chain.head)
             throw error
         }
 
@@ -2150,7 +2211,7 @@ public actor Link {
             linkLogger.error("Advertising segment \(nextIndex, privacy: .public)/\(chain.totalSegments, privacy: .public) failed: \(error, privacy: .public); concluding the transfer head")
             _ = dropOutboundTransfer(of: segmentHash)
             await chain.head.concludeLinkClosed()
-            await resourceCallbacks?.resourceConcluded(chain.head)
+            await concludeOutbound(chain.head)
             throw error
         }
         linkLogger.info("Advertised segment \(nextIndex, privacy: .public)/\(chain.totalSegments, privacy: .public)")
@@ -2952,14 +3013,14 @@ public actor Link {
                         // Final segment proven — conclude the transfer against
                         // the head resource the caller is holding.
                         try await chain.head.transitionState(to: .complete)
-                        await resourceCallbacks?.resourceConcluded(chain.head)
+                        await concludeOutbound(chain.head)
                         return
                     }
 
                     try await resource.transitionState(to: .complete)
 
                     // Notify callback
-                    await resourceCallbacks?.resourceConcluded(resource)
+                    await concludeOutbound(resource)
                 } catch {
                     linkLogger.error("Resource proof handling failed: \(error, privacy: .public)")
                 }
@@ -3045,19 +3106,19 @@ public actor Link {
                     let concluded = dropOutboundTransfer(of: hash) ?? resource
                     try? await concluded.transitionState(to: .rejected)
                     outboundResources.removeValue(forKey: hash)
-                    await resourceCallbacks?.resourceConcluded(concluded)
+                    await concludeOutbound(concluded)
                     return
                 }
             }
         }
 
         // Fallback: reject most recently advertised resource
-        if let (hash, resource) = outboundResources.first {
+        if let (hash, resource) = outboundResources.first(where: { !waitingTransfers.contains($0.key) }) {
             let resourceState = await resource.state
             if resourceState == .advertised {
                 try? await resource.transitionState(to: .rejected)
                 outboundResources.removeValue(forKey: hash)
-                await resourceCallbacks?.resourceConcluded(resource)
+                await concludeOutbound(resource)
             }
         }
     }
@@ -3079,7 +3140,7 @@ public actor Link {
                     let concluded = dropOutboundTransfer(of: hash) ?? resource
                     try? await concluded.transitionState(to: .cancelled)
                     outboundResources.removeValue(forKey: hash)
-                    await resourceCallbacks?.resourceConcluded(concluded)
+                    await concludeOutbound(concluded)
                     return
                 }
             }

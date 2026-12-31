@@ -143,6 +143,25 @@ final class LinkPacketTimeoutTests: XCTestCase {
         XCTAssertNil(stored)
     }
 
+    /// Cancelled while it is on its way back to the queue. It was in neither
+    /// list then, so the cancel missed it and it was sent anyway.
+    func testACancelDuringTheTimeoutIsKept() async throws {
+        let (router, dbPath) = try await makeRouter()
+        for _ in 0..<20 {
+            let message = try await sentMessage(in: dbPath)
+            let token = await arm(router, message, try makeLink())
+            let timeout = Task { await router.linkPacketTimedOut(messageHash: message.hash, token: token) }
+            while await router.awaitingLinkProof[message.hash] != nil { await Task.yield() }
+            await router.cancelPending(message.hash)
+            await timeout.value
+
+            let queued = await router.pendingOutbound.first { $0.hash == message.hash }
+            XCTAssertTrue(queued == nil || queued?.state == .cancelled)
+            let stored = try await LXMFDatabase(path: dbPath).getMessage(id: message.hash)
+            XCTAssertEqual(stored?.state, .cancelled)
+        }
+    }
+
     /// A link still carrying traffic is alive: its proof is late, perhaps queued
     /// on a radio behind a photo's parts. Retry the message; keep the link, and
     /// with it every transfer it is carrying.

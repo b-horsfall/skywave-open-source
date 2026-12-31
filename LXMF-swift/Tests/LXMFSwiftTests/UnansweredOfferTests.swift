@@ -88,10 +88,12 @@ final class UnansweredOfferTests: XCTestCase {
     }
 
     private func offer(_ message: LXMessage, on router: LXMRouter, attempts: Int,
-                       ends state: ResourceState = .failed, unanswered: Bool = true) async throws {
+                       ends state: ResourceState = .failed, unanswered: Bool = true,
+                       neverOffered: Bool = false) async throws {
         let resource = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
         try await router.beginTransfer(resource, of: message.hash, attempts: attempts)
-        await router.handleOutboundResourceFailed(resourceHash: resource, resourceState: state, unanswered: unanswered)
+        await router.handleOutboundResourceFailed(resourceHash: resource, resourceState: state,
+                                                  unanswered: unanswered, neverOffered: neverOffered)
     }
 
     /// Twenty offers, past the eight attempts that used to fail the message.
@@ -126,6 +128,22 @@ final class UnansweredOfferTests: XCTestCase {
         try await offer(message, on: router, attempts: 3, unanswered: false)
         let attempts = await router.pendingOutbound.first?.deliveryAttempts
         XCTAssertEqual(attempts, 3)
+    }
+
+    /// One that was still waiting for its turn on the link when it closed.
+    func testATransferThatWasNeverOfferedDoesNotCount() async throws {
+        let (router, reports) = try await makeRouter(me, carrier: false)
+        let message = try await queue(2_000, on: router)
+        for _ in 0..<12 {
+            try await offer(message, on: router, attempts: LXMRouter.MAX_DELIVERY_ATTEMPTS,
+                            unanswered: false, neverOffered: true)
+        }
+        let pending = await router.pendingOutbound
+        XCTAssertEqual(pending.map(\.hash), [message.hash])
+        XCTAssertEqual(pending.first?.deliveryAttempts, LXMRouter.MAX_DELIVERY_ATTEMPTS - 1)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let failed = await reports.failed
+        XCTAssertEqual(failed, [])
     }
 
     func testARefusalStillEndsTheMessage() async throws {

@@ -36,13 +36,15 @@ public actor LXMFDatabase {
     public init(path: String) throws {
         // Configure database
         var config = Configuration()
+        // Wait up to 5 seconds for a lock, from the first statement of each
+        // connection on. Set by a statement below, it came after WAL mode, and
+        // opening failed while another connection to the file was closing.
+        config.busyMode = .timeout(5)
         config.prepareDatabase { db in
             // Enable WAL mode for concurrent reads during writes
             try db.execute(sql: "PRAGMA journal_mode=WAL")
             // Set synchronous mode to NORMAL for better performance
             try db.execute(sql: "PRAGMA synchronous=NORMAL")
-            // Retry for up to 5 seconds if the database is locked
-            try db.execute(sql: "PRAGMA busy_timeout=5000")
         }
 
         // Create database pool (allows concurrent reads during writes in WAL mode)
@@ -192,7 +194,7 @@ public actor LXMFDatabase {
 
         // v10: the route a message took, as this device saw it.
         //
-        // Skywave patch. Local only: none of this is in the packed message.
+        // Hail patch. Local only: none of this is in the packed message.
         // Nullable throughout, because rows from before it do not know.
         migrator.registerMigration("v10_message_route") { db in
             try db.alter(table: "messages") { t in
@@ -203,7 +205,7 @@ public actor LXMFDatabase {
             }
         }
 
-        // Skywave patch: which sent messages this device is still owed a proof
+        // Hail patch: which sent messages this device is still owed a proof
         // for. Zero for every row from before it, which cannot be told apart
         // from one a mailbox holds or another device sent.
         migrator.registerMigration("v11_awaiting_proof") { db in
@@ -212,7 +214,7 @@ public actor LXMFDatabase {
             }
         }
 
-        // Skywave patch: received messages dated after they arrived, from
+        // Hail patch: received messages dated after they arrived, from
         // before `saveMessage` stopped taking the sender's word for it.
         migrator.registerMigration("v12_received_dates_not_in_future") { db in
             try LXMFDatabase.correctFutureDates(in: db)
@@ -220,7 +222,7 @@ public actor LXMFDatabase {
 
         // v13: when a message was read, here or at the other end.
         //
-        // Skywave patch. Nullable, and not backfilled: rows from before it do
+        // Hail patch. Nullable, and not backfilled: rows from before it do
         // not know.
         migrator.registerMigration("v13_message_read_at") { db in
             try db.alter(table: "messages") { t in
@@ -230,11 +232,24 @@ public actor LXMFDatabase {
 
         // v14: a position update the map refused, so the chat shows it.
         //
-        // Skywave patch. Null for every other message. See `keepInChat`.
+        // Hail patch. Null for every other message. See `keepInChat`.
         migrator.registerMigration("v14_position_in_chat") { db in
             try db.alter(table: "messages") { t in
                 t.add(column: "position_in_chat", .integer)
             }
+        }
+
+        // v15: a received message the app has not had yet.
+        //
+        // Hail patch. Zero for every row from before it: those were handed
+        // over, or it is long too late. The index holds only the ones waiting.
+        migrator.registerMigration("v15_awaiting_app") { db in
+            try db.alter(table: "messages") { t in
+                t.add(column: "awaiting_app", .integer).notNull().defaults(to: 0)
+            }
+            try db.execute(sql: """
+                CREATE INDEX idx_messages_awaiting_app ON messages(timestamp) WHERE awaiting_app = 1
+                """)
         }
 
         try migrator.migrate(dbPool)
@@ -375,8 +390,10 @@ public actor LXMFDatabase {
     /// Creates or updates conversation record based on message.
     ///
     /// - Parameter message: LXMessage to save (must be packed)
+    /// - Parameter awaitingApp: The app has yet to be handed this one. Undone
+    ///   by `markHandedToApp`; see `messagesAwaitingApp`.
     /// - Throws: DatabaseError or LXMFError if save fails
-    public func saveMessage(_ message: LXMessage) throws {
+    public func saveMessage(_ message: LXMessage, awaitingApp: Bool = false) throws {
         // A sender's clock may be wrong, or not a clock at all. Sorted by a date
         // ahead of its arrival, one message sat at the bottom of the thread and
         // the top of the list for good.
@@ -394,9 +411,10 @@ public actor LXMFDatabase {
             // The route columns are written once, by `updateMessageRoute`, and
             // the router's in-memory copy of a pending message does not carry
             // them. Re-saving that copy must not wipe what was recorded.
-            if let existing = try MessageRecord
+            let existing = try MessageRecord
                 .filter(Column("message_id") == message.hash)
-                .fetchOne(db) {
+                .fetchOne(db)
+            if let existing {
                 record.hops = record.hops ?? existing.hops
                 record.sentInterface = record.sentInterface ?? existing.sentInterface
                 record.sentRelay = record.sentRelay ?? existing.sentRelay
@@ -411,6 +429,29 @@ public actor LXMFDatabase {
 
             // Save message (insert or replace)
             try record.save(db)
+
+            if awaitingApp, existing == nil {
+                try db.execute(sql: "UPDATE messages SET awaiting_app = 1 WHERE message_id = ?",
+                               arguments: [message.hash])
+            }
+        }
+    }
+
+    /// The ids of the received messages that were saved and never handed to
+    /// the app, oldest first: it was killed, or crashed, in between.
+    public func messagesAwaitingApp() throws -> [Data] {
+        try dbPool.read { db in
+            try Data.fetchAll(db, sql: """
+                SELECT message_id FROM messages WHERE awaiting_app = 1 ORDER BY timestamp ASC
+                """)
+        }
+    }
+
+    /// The app has this message now.
+    public func markHandedToApp(id: Data) throws {
+        try dbPool.write { db in
+            try db.execute(sql: "UPDATE messages SET awaiting_app = 0 WHERE message_id = ? AND awaiting_app = 1",
+                           arguments: [id])
         }
     }
 
@@ -421,6 +462,12 @@ public actor LXMFDatabase {
         guard let error = error as? DatabaseError else { return false }
         return [.SQLITE_CONSTRAINT, .SQLITE_MISMATCH, .SQLITE_TOOBIG]
             .contains(error.resultCode)
+    }
+
+    /// Whether a save failed only because something else held the file.
+    static func isLocked(_ error: Error) -> Bool {
+        guard let error = error as? DatabaseError else { return false }
+        return [.SQLITE_BUSY, .SQLITE_LOCKED].contains(error.resultCode)
     }
 
     /// Get message by ID.
@@ -449,6 +496,15 @@ public actor LXMFDatabase {
             try MessageRecord
                 .filter(Column("message_id") == id)
                 .fetchCount(db) > 0
+        }
+    }
+
+    /// Whether anything received from this person is kept.
+    public func hasIncomingMessage(in conversation: Data) throws -> Bool {
+        try dbPool.read { db in
+            try !MessageRecord
+                .filter(Column("conversation_hash") == conversation && Column("incoming") == true)
+                .isEmpty(db)
         }
     }
 
@@ -496,7 +552,7 @@ public actor LXMFDatabase {
 
     /// Update the delivery method a stored message records.
     ///
-    /// Skywave patch: a direct message handed to the propagation node in
+    /// Hail patch: a direct message handed to the propagation node in
     /// flight (`LXMRouter.handToPropagation`) kept `method = direct` in its
     /// row, because every later write is state-only. After a relaunch the
     /// row therefore read as a direct send still waiting, not as one in a
@@ -512,7 +568,7 @@ public actor LXMFDatabase {
 
     /// Record the route an outbound message left on.
     ///
-    /// Skywave patch. Written when the message leaves, from the path table
+    /// Hail patch. Written when the message leaves, from the path table
     /// as it stood at that moment; a nil argument leaves its column alone.
     public func updateMessageRoute(
         id: Data,
@@ -544,7 +600,7 @@ public actor LXMFDatabase {
     ///
     /// - Parameters:
     ///   - limit: Maximum number of conversations to return, or nil for every one.
-    ///     Skywave patch: this defaulted to 100, and callers that asked for
+    ///     Hail patch: this defaulted to 100, and callers that asked for
     ///     "all conversations" silently lost the older ones.
     ///   - offset: Number of conversations to skip
     /// - Returns: Array of ConversationRecord
@@ -561,7 +617,7 @@ public actor LXMFDatabase {
 
     /// Every conversation this device has sent a one-to-one message in.
     ///
-    /// Skywave addition. Group legs are stored in the member's conversation
+    /// Hail addition. Group legs are stored in the member's conversation
     /// too and do not count: sending to a group is not writing to its members.
     public func conversationsWithSentMessages() throws -> [Data] {
         try dbPool.read { db in
@@ -870,6 +926,17 @@ public actor LXMFDatabase {
         }
     }
 
+    /// The newest messages of all conversations from before a moment, newest
+    /// first, without position updates.
+    public func newestMessageIDs(before moment: Date, limit: Int, offset: Int = 0) throws -> [Data] {
+        try dbPool.read { db in
+            try Data.fetchAll(db, sql: """
+                SELECT message_id FROM messages WHERE timestamp < ? AND \(LXMessage.isNotPositionUpdateSQL)
+                ORDER BY timestamp DESC LIMIT ? OFFSET ?
+                """, arguments: [moment.timeIntervalSince1970, limit, offset])
+        }
+    }
+
     /// The whole of these messages, in no particular order.
     public func getMessageRecords(ids: [Data]) throws -> [MessageRecord] {
         try dbPool.read { db in try MessageRecord.filter(ids.contains(Column("message_id"))).fetchAll(db) }
@@ -884,6 +951,26 @@ public actor LXMFDatabase {
     /// - Throws: DatabaseError
     public func loadPendingOutbound() throws -> [LXMessage] {
         try readableMessages(inState: .outbound, order: "timestamp ASC")
+    }
+
+    /// Put back in the queue what was stored in the middle of a send, and mark
+    /// `.failed` what is too old for it. The process that was sending is gone,
+    /// so nothing else will ever move these rows.
+    ///
+    /// Only for a router that is starting. One that used up its attempts gets
+    /// at least one more, like a message whose proof never came.
+    public func reopenInterruptedSends(notBefore: Date, attemptLimit: Int) throws {
+        try dbPool.write { db in
+            for (state, condition) in [(LXMessageState.outbound, "timestamp >= ?"), (.failed, "timestamp < ?")] {
+                try db.execute(
+                    sql: """
+                        UPDATE messages SET state = ?, delivery_attempts = min(delivery_attempts, ?), updated_at = ?
+                        WHERE state = ? AND incoming = 0 AND \(condition)
+                        """,
+                    arguments: [state.rawValue, attemptLimit - 1, Date().timeIntervalSince1970,
+                                LXMessageState.sending.rawValue, notBefore.timeIntervalSince1970])
+            }
+        }
     }
 
     /// Messages sent straight to their recipient whose delivery proof never
@@ -946,13 +1033,14 @@ public actor LXMFDatabase {
 
     /// Record that a mailbox took a message. No proof of delivery will come
     /// for it, whatever an earlier direct try was waiting for. One that has
-    /// already come stands.
+    /// already come stands, and so does the mailbox's own refusal: sending the
+    /// message again starts by storing it as waiting.
     public func markInMailbox(id: Data) throws {
         try dbPool.write { db in
             try db.execute(
-                sql: "UPDATE messages SET state = ?, awaiting_proof = 0, updated_at = ? WHERE message_id = ? AND state <> ?",
+                sql: "UPDATE messages SET state = ?, awaiting_proof = 0, updated_at = ? WHERE message_id = ? AND state NOT IN (?, ?)",
                 arguments: [LXMessageState.sent.rawValue, Date().timeIntervalSince1970, id,
-                            LXMessageState.delivered.rawValue])
+                            LXMessageState.delivered.rawValue, LXMessageState.rejected.rawValue])
         }
     }
 
@@ -1039,7 +1127,7 @@ public actor LXMFDatabase {
         }
     }
 
-    // MARK: - Read receipts (Skywave patch)
+    // MARK: - Read receipts (Hail patch)
 
     /// Mark every incoming message in a conversation read, and return the ones
     /// that were not read before, newest first and `limit` at most.
@@ -1053,7 +1141,9 @@ public actor LXMFDatabase {
     public func markIncomingRead(
         conversation hash: Data, upTo last: Double = .greatestFiniteMagnitude, at when: Date, limit: Int
     ) throws -> [MessageRecord] {
-        try dbPool.write { db in
+        // Looked for before the write: it reads through the whole conversation,
+        // pictures included, and nothing can be saved while a write goes on.
+        let (unread, ids) = try dbPool.read { db in
             let unread = try MessageRecord
                 .filter(Column("conversation_hash") == hash)
                 .filter(Column("incoming") == true)
@@ -1062,16 +1152,23 @@ public actor LXMFDatabase {
                 .order(Column("timestamp").desc)
                 .limit(limit)
                 .fetchAll(db)
-            guard !unread.isEmpty else { return [] }
-            try db.execute(
+            guard unread.count >= limit else { return (unread, unread.map(\.messageId)) }
+            return (unread, try Data.fetchAll(
+                db,
                 sql: """
-                    UPDATE messages SET read_at = ?
+                    SELECT message_id FROM messages
                     WHERE conversation_hash = ? AND incoming = 1 AND read_at IS NULL AND timestamp <= ?
                     """,
-                arguments: [when.timeIntervalSince1970, hash, last]
-            )
-            return unread
+                arguments: [hash, last]))
         }
+        guard !ids.isEmpty else { return [] }
+        try dbPool.write { db in
+            for id in ids {
+                try db.execute(sql: "UPDATE messages SET read_at = ? WHERE message_id = ? AND read_at IS NULL",
+                               arguments: [when.timeIntervalSince1970, id])
+            }
+        }
+        return unread
     }
 
     /// Record when one received message was read, when that was elsewhere.
@@ -1091,6 +1188,11 @@ public actor LXMFDatabase {
     /// A prefix that matches nothing, a message sent to somebody else, and one
     /// already known to be read are all passed over: the names come from the
     /// other end.
+    ///
+    /// Each is found by its place in the index on ids. Compared with every
+    /// message of the conversation, pictures read through each time, a dozen
+    /// names can take seconds, and a message that comes in meanwhile cannot be
+    /// saved: the router writes through a connection of its own.
     public func markOutgoingRead(prefixes: [Data], recipient: Data, at when: Date) throws -> [MessageRecord] {
         try dbPool.write { db in
             var changed: [MessageRecord] = []
@@ -1099,10 +1201,10 @@ public actor LXMFDatabase {
                     db,
                     sql: """
                         SELECT * FROM messages
-                        WHERE conversation_hash = ? AND incoming = 0 AND read_at IS NULL
-                          AND substr(message_id, 1, ?) = ?
+                        WHERE message_id >= ? AND message_id < ?
+                          AND +conversation_hash = ? AND incoming = 0 AND read_at IS NULL
                         """,
-                    arguments: [recipient, prefix.count, prefix]
+                    arguments: [prefix, Self.end(ofPrefix: prefix), recipient]
                 ) else { continue }
                 try db.execute(
                     sql: "UPDATE messages SET read_at = ?, updated_at = ? WHERE message_id = ?",
@@ -1112,6 +1214,15 @@ public actor LXMFDatabase {
             }
             return changed
         }
+    }
+
+    /// The first id after all that begin with `prefix`. Ids are 32 bytes.
+    static func end(ofPrefix prefix: Data) -> Data {
+        var end = Data(prefix)
+        while let last = end.popLast() {
+            if last < .max { return end + [last + 1] }
+        }
+        return Data(repeating: .max, count: max(prefix.count, 32) + 1)
     }
 
     // MARK: - Icon Appearance
@@ -1171,7 +1282,7 @@ public actor LXMFDatabase {
         // conversation with them. It is stored here because the router persists
         // everything it sends and receives — that is what lets a queued leg
         // survive a relaunch — and the foreign key needs a row to hang it on.
-        // It must not touch that row's summary: a Skywave tester's group
+        // It must not touch that row's summary: a Hail tester's group
         // greeting became the last message of both members' one-to-one threads,
         // and an invite would have put "Group invite: …" there.
         //

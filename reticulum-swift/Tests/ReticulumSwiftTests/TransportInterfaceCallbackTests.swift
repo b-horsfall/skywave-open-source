@@ -109,4 +109,20 @@ final class TransportInterfaceCallbackTests: XCTestCase {
         await transport.setOnInterfacePeerSpawned { _ in }
         await transport.setOnInterfacePeerSpawned(nil)
     }
+
+    /// Says nothing for an interface that was never there.
+    func testOnInterfaceRemovedFiresOnlyForAnInterfaceThatWasThere() async throws {
+        let transport = ReticulumTransport(pathTable: PathTable())
+        let recorder = InvocationRecorder()
+        await transport.setOnInterfaceRemoved { id in await recorder.record(id) }
+
+        await transport.removeInterface(id: "nobody")
+        let before = await recorder.count
+        XCTAssertEqual(before, 0)
+
+        try await transport.addInterface(MockInterface(id: "iface-1"))
+        await transport.removeInterface(id: "iface-1")
+        let ids = await recorder.ids
+        XCTAssertEqual(ids, ["iface-1"])
+    }
 }

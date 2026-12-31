@@ -19,6 +19,19 @@ cancelled task, so the loop spun for the full timeout (15 s from the NomadNet
 client) after a Stop or a page change. It now returns false as soon as
 `Task.isCancelled`. Caller behavior is unchanged for uncancelled tasks.
 
+### `ReticulumTransport.onInterfaceRemoved` (new feature)
+
+**Site:** `Sources/ReticulumSwift/Transport/ReticulumTransport.swift`, called at the
+end of `removeInterface(id:only:)`.
+
+**Python reference:** No equivalent. Apps read `RNS.Transport.interfaces`.
+
+**Reason:** the other half of `onInterfacePeerSpawned`. When one of several
+Bluetooth, Multipeer or local network peers drops, the parent stays up, so nothing
+told the app. Its Scope went on drawing that device as connected.
+
+Tests: `TransportInterfaceCallbackTests.testOnInterfaceRemovedFires*`.
+
 ### `ReticulumTransport.onInterfacePeerSpawned` / `onInterfaceConnected` (new feature)
 
 **Sites:** `Sources/ReticulumSwift/Transport/ReticulumTransport.swift` —
@@ -219,7 +232,7 @@ sample, across five minutes.
 
 **Sites:** `Sources/ReticulumSwift/Transport/ReticulumTransport.swift` —
 `handlePathRequest`, step 3 ("Forward path request to other interfaces").
-`SkywaveKit/Sources/SkywaveKit/Node/NodeService.swift` builds every
+`HailKit/Sources/HailKit/Node/NodeService.swift` builds every
 `InterfaceConfig` with `mode: .full` (six sites), and the three spawned child
 types — `AutoInterfacePeer`, `BLEPeerInterface`, `MPCPeerInterface` — hardcode
 `mode: .full` too. One connection differs: `IncomingConnections` makes the
@@ -351,13 +364,13 @@ does not wait on the interface files adopting the property.
 **Caveat.** An `AutoInterface` in tunnel mode owns the socket itself and has no
 children to fan out to. A host that installs an outbound hook must call
 `setTransmitsDirectly(id:_:)` with `true`, or the local network stops carrying
-announces entirely. Nothing in Skywave uses tunnel mode today.
+announces entirely. Nothing in Hail uses tunnel mode today.
 
 ## What draining a held announce queue actually costs, and why the UV-Pro now declares a bitrate
 
 **Sites:** `Sources/ReticulumSwift/Transport/ReticulumTransport.swift` — the
 queue drain in `processAnnounceRetransmissions`.
-`SkywaveKit/Sources/SkywaveKit/Node/NodeService.swift` — the UV-Pro's
+`HailKit/Sources/HailKit/Node/NodeService.swift` — the UV-Pro's
 `InterfaceConfig`, which now passes `bitrate: UVProInterface.onAirBitrate`.
 
 The two deviations above turn a dropped announce into a held one. That is the
@@ -416,7 +429,7 @@ Python restores `destination_table` at start only when transport is enabled
 (`Transport.py:403-455`). A plain client does not need to: it normally runs
 against a shared `rnsd` instance that keeps the table across *client* restarts.
 
-Skywave has no shared instance. The iOS process is the whole node, and iOS ends
+Hail has no shared instance. The iOS process is the whole node, and iOS ends
 it whenever a suspended app has sat long enough — so with an in-memory table
 every route vanished at each relaunch. A build 24 tester reported every
 conversation reading NO ROUTE minutes after the screen slept, from a process
@@ -554,7 +567,7 @@ all so that anyone who can reach the port cannot hold the node up.
   holding itself weakly and was usually deallocated first, so the socket stayed
   open and the client stayed in the server's list.
 - **An optional limit on clients** (`maxClients`, nil by default so the
-  conformance bridge is unchanged; Skywave sets 32). Python has none. A
+  conformance bridge is unchanged; Hail sets 32). Python has none. A
   connection past the limit is closed as it arrives.
 - **Keepalive is set in full.** Python on macOS sets only `SO_KEEPALIVE` and
   the idle time; on Linux it also sets the interval, the probe count and
@@ -572,7 +585,7 @@ Python has neither, and a node that anyone can link to needs both.
   for hundreds. The refusal is silence, which is what Python does for every
   request it will not answer. It is checked before the handler runs.
 - **A destination may limit its inbound links** (`Destination.maxInboundLinks`,
-  nil by default). A link request past the limit is ignored. Skywave sets 16
+  nil by default). A link request past the limit is ignored. Hail sets 16
   on its page host.
 
 - **A link may share an `InboundTransferBudget`** (`Link.setInboundTransferBudget`,
@@ -650,7 +663,7 @@ Deliberate differences:
   pending at a time, as in Python's `server_loop`, and each accepted stream is
   registered with the transport before its first byte is read. Python keeps
   the destination's private key in a file under `storage/i2p`; here the caller
-  supplies load and save closures, and Skywave backs them with the Keychain.
+  supplies load and save closures, and Hail backs them with the Keychain.
   A store that cannot be read is an error, never a reason to generate a new
   key, and a key that could not be stored is not used.
 - **At most 16 accepted streams at once** (`I2PListener.maxPeers`). Python has
@@ -775,7 +788,7 @@ reopened every five seconds (`StreamConnection`). Where it differs:
 - **1.5 stop bits is not offered** (pyserial accepts it; termios has no flag
   for it, and the reference's own config parser reads `stopbits` as an int).
 
-## KISS TNC interface (outside this package: `SkywaveKit/Sources/UVProInterface/KISSTNCInterface.swift`)
+## KISS TNC interface (outside this package: `HailKit/Sources/UVProInterface/KISSTNCInterface.swift`)
 
 Counterpart of `RNS/Interfaces/KISSInterface.py` and, when given a station
 address, `AX25KISSInterface.py`. It is recorded here because this file is the
@@ -828,7 +841,7 @@ by `MessagePackLimitsTests`.
 
 ## Probes: a receipt its owner validates, and the responder (`rnprobe`, `respond_to_probes`)
 
-Added for Skywave's Probe tool, which matches `RNS/Utilities/rnprobe.py` on the
+Added for Hail's Probe tool, which matches `RNS/Utilities/rnprobe.py` on the
 wire (16 random bytes in an ordinary SINGLE data packet; wait
 `DEFAULT_TIMEOUT` 12 s + `first_hop_timeout`).
 
@@ -851,14 +864,14 @@ The responder itself needed nothing in this package. Where it differs:
   probe destination sets `PROVE_ALL` (Transport.py:416). This port proves every
   SINGLE data packet delivered to any registered destination that holds private
   keys (`handleRegularData`), so `rnstransport.probe` answers by being
-  registered, and so does every other destination Skywave registers. A Python
+  registered, and so does every other destination Hail registers. A Python
   node's `nomadnetwork.node` destination stays silent to a
-  probe; Skywave's answer.
+  probe; Hail's answer.
 - **Links are not refused.** Python calls `accepts_links(False)` on the probe
   destination. This port has no such switch, so a link request to it is
   accepted and then carries nothing.
 - **When it is announced.** Python announces it with the other management
-  destinations, 15 s after start and every two hours. Skywave announces it when
+  destinations, 15 s after start and every two hours. Hail announces it when
   it is switched on and with each of the device's own announces, and answers a
   path request for it at any time.
 - **Proofs are implicit only** (the 64-byte signature), as before. Explicit
@@ -1228,3 +1241,54 @@ two more. `TCPInterface` now doubles up to 16 seconds and then grows by a
 quarter (`ExponentialBackoff.doublingLimit`), so past the first minutes the wait
 is about a third of the outage so far or less. The five-minute cap and the 25 percent spread are as
 before. Radios keep their own shorter delays. Tests: `ExponentialBackoffTests`.
+
+## One outgoing transfer at a time on a link
+
+This is Python's own rule: `Resource.__advertise_job` holds an advertisement
+back while the link has an outgoing resource. This library offered every
+transfer at once. Python's receiving side hands each part to every resource on
+the link, and `Resource.receive_part` puts one it has just proven back to
+"transferring", so its owner never sees it finished: a mailbox acknowledged a
+long text and then dropped it, without a word to the sender.
+
+`Link.sendResource` still returns at once. A transfer that has to wait stays
+`.queued`, where no deadline runs, and goes out when the one before it is
+proven, refused, cancelled or timed out. A split transfer keeps its turn to its
+last segment. When the link closes, those still waiting end as `.failed` with
+`Resource.neverOffered` set, and with `offerWentUnanswered` too if the transfer
+ahead of them met silence.
+
+Tests: `ResourceTurnTests`.
+
+## A link request works out its keys and link ID once
+
+`LinkRequest` derived both public keys, and from them the link ID, each time they
+were read, and the side that opened a link reads the ID for every packet. In a call
+that was about 4.5% of the processor (Night, 25 Dec 2026). They are now worked out
+when the request is made. What goes over the network is the same. Test:
+`LinkRequestTests.testTheLinkIdIsWorkedOutOnce`.
+
+## A link knows its connection as soon as it is asked for
+
+`handleLinkRequest` told a link which interface its request came in on only after
+the destination's link callback had run. It now does so before, because calls
+share the room for links that aren't up yet between the connections. What goes
+over the network is the same. Test:
+`CallAttackTests.testALinkKnowsItsConnectionFromTheStart`.
+
+## An identity keeps its public keys
+
+`Identity` worked its public keys out from the private ones on every read, and
+`hash` reads both. Comparing 10,000 path table entries with the app's own
+addresses did that tens of thousands of times: 32 of the 45 seconds of CPU of a
+start by push on an iPhone (29 December 2026), where iOS allows 48 in a minute.
+They are now stored when the identity is made, as Python does. The keys and
+hashes are the same.
+
+## A Bluetooth restore identifier only where the app may use one
+
+CoreBluetooth ends an app that makes a central with a restore identifier and
+doesn't list `bluetooth-central` under `UIBackgroundModes`. Hail for Vision Pro
+doesn't list it, so turning on Nearby there closed the app. The identifier is now
+left out unless the app declares the mode (`BluetoothRestoration`). Nothing
+changes on iPhone, iPad or Mac. Test: `BluetoothRestorationTests`.

@@ -60,7 +60,24 @@ extension LXMRouter {
         return quietSyncNewMessages
     }
 
+    /// Be told what every look in a mailbox came to, whoever asked for it.
+    public func setOnMailboxCheck(_ report: (@Sendable (MailboxCheck) -> Void)?) {
+        onMailboxCheck = report
+    }
+
     private func sync(from node: Data?) async throws {
+        mailboxCheck = MailboxCheck(mailbox: node ?? Data())
+        do {
+            try await performSync(from: node)
+        } catch {
+            mailboxCheck.failure = syncState.errorDescription ?? "\(error)"
+            onMailboxCheck?(mailboxCheck)
+            throw error
+        }
+        onMailboxCheck?(mailboxCheck)
+    }
+
+    private func performSync(from node: Data?) async throws {
         guard let propagationNode = node else {
             syncLogger.error("[SYNC] No outboundPropagationNode set")
             syncState.state = .noPath
@@ -147,6 +164,7 @@ extension LXMRouter {
         }
 
         let transientIds = parseTransientIdList(listResponse)
+        mailboxCheck.listed = transientIds.count
         syncLogger.info("[SYNC] LIST: \(transientIds.count) messages on node")
 
         if transientIds.isEmpty {
@@ -163,6 +181,7 @@ extension LXMRouter {
 
         // Filter out messages we already have
         let (wantIds, haveIds) = syncLists(offered: transientIds)
+        mailboxCheck.wanted = wantIds.count
 
         if wantIds.isEmpty {
             // We have all messages already, just ACK
@@ -200,6 +219,7 @@ extension LXMRouter {
         // Wait for WANT response (array of message data)
         let wantResponse = try await waitForRequestResponse(wantReceipt)
         let receivedMessages = parseMessageDataArray(wantResponse)
+        mailboxCheck.received = receivedMessages.count
         syncLogger.info("[SYNC] Received \(receivedMessages.count) messages (\(wantResponse.count) bytes)")
 
         // Process received messages through receiveDelivery
@@ -212,9 +232,9 @@ extension LXMRouter {
         var haveIdsToAck: [Data] = []
 
         for (i, messageData) in receivedMessages.enumerated() {
-            guard let outcome = await ingestPropagatedMessage(messageData, index: i) else {
-                continue
-            }
+            let outcome = await ingestPropagatedMessage(messageData, index: i)
+            mailboxCheck.count(accepted: outcome?.accepted, saved: outcome?.saved)
+            guard let outcome else { continue }
             // Not acknowledged, so the node keeps it for the next sync.
             guard outcome.saved else {
                 lastSyncNotSaved += 1
@@ -256,6 +276,7 @@ extension LXMRouter {
 
         // Complete
         syncState.leftOnNode = PropagationTransferState.left(offered: transientIds.count, held: haveIds.count, received: haveIdsToAck.count)
+        mailboxCheck.left = syncState.leftOnNode
         syncState.state = .complete
         syncState.lastSync = Date()
         notifySyncStateUpdate()

@@ -231,7 +231,7 @@ extension BLEError: LocalizedError {
             // Bluetooth.h:274-282 is `bt_security_request_callback` returning
             // false whenever `bt_allow_pairing` is clear; Bluetooth.h:44 is the
             // 35 000 ms timeout. So an earlier draft of this sentence that
-            // ended "then pair it again from Skywave" sent people to a pairing
+            // ended "then pair it again from Hail" sent people to a pairing
             // attempt the radio was always going to reject, and left them
             // concluding the app was broken. Do not shorten it back.
             //

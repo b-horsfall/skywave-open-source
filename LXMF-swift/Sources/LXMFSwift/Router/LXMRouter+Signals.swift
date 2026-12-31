@@ -10,7 +10,7 @@ import ReticulumSwift
 /// Signals: messages one app sends another that are never correspondence, such
 /// as a read receipt or a typing mark.
 ///
-/// Skywave patch. On the wire a signal is an ordinary signed, encrypted LXMF
+/// Hail patch. On the wire a signal is an ordinary signed, encrypted LXMF
 /// message with no title and no content, named by `FIELD_CUSTOM_TYPE`. What is
 /// different is how the router treats it:
 ///

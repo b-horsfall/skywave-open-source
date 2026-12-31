@@ -337,7 +337,7 @@ final class SAMSocket: @unchecked Sendable {
 
 // MARK: - Client
 
-/// The command sequences Skywave needs, and nothing else from the spec.
+/// The command sequences Hail needs, and nothing else from the spec.
 public enum SAM {
 
     /// How long each step may take.

@@ -279,6 +279,25 @@ final class SaveFailureTests: XCTestCase {
 
     /// A message the database will never take is refused like any malformed
     /// one, or the mailbox would serve it on every sync for good.
+    /// Something else writes for longer than one save waits.
+    func testAMessageIsSavedOnceALongWriteIsOver() async throws {
+        let f = try await makeFixture()
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_open(f.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        let (packed, hash) = try message("while busy", f, method: .direct)
+
+        async let outcome = f.router.receiveDelivery(packed, method: .direct)
+        try await Task.sleep(nanoseconds: 6_500_000_000)
+        XCTAssertEqual(sqlite3_exec(db, "COMMIT", nil, nil, nil), SQLITE_OK)
+
+        let result = await outcome
+        XCTAssertEqual(result, .accepted)
+        let stored = try await isStored(hash, f)
+        XCTAssertTrue(stored)
+    }
+
     func testAMessageTheDatabaseRefusesDoesNotComeBack() async throws {
         let f = try await makeFixture()
         try execute("""

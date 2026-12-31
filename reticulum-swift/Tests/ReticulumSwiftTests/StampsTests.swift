@@ -69,4 +69,32 @@ final class StampsTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(r.value, 25)
         XCTAssertEqual(r.stamp.count, Stamps.stampLength)
     }
+
+    /// The other side names its price for a connection. One that can't be paid
+    /// in time is turned down before any work, not after 15 seconds of it on
+    /// every try, and one that can be is still paid.
+    func testAConnectionThatCostsTooMuchIsTurnedDownAtOnce() async throws {
+        for (cost, opens) in [(UInt8(40), false), (UInt8(23), false), (UInt8(6), true)] {
+            let pair = try await LinkPair()
+            let keys = pair.destination.identity!.publicKeys
+            // An announce as the path table keeps it: keys, name, random hash,
+            // signature, then app data that ends in the price.
+            let price = Data([0xC1, 0x00]) + Data(repeating: 0xAB, count: 14) + Data([0, cost])
+            let announce = keys + Data(repeating: 2, count: 10) + Data(repeating: 3, count: 10)
+                + Data(repeating: 4, count: 64) + price
+            await pair.caller.getPathTable().record(entry: PathEntry(
+                destinationHash: pair.destination.hash, publicKeys: keys, interfaceId: pair.callerSide.id,
+                hopCount: 0, randomBlob: Data(repeating: 8, count: 10), announceData: announce))
+            let heard = await pair.caller.announcedLinkCost(for: pair.destination.hash)
+            XCTAssertEqual(heard, Double(cost))
+            let began = Date()
+            do {
+                _ = try await pair.caller.initiateLink(to: pair.destination, identity: pair.callerIdentity)
+                XCTAssertTrue(opens, "cost \(cost)")
+            } catch TransportError.stampGenerationFailed {
+                XCTAssertFalse(opens, "cost \(cost)")
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(began), 3, "cost \(cost)")
+        }
+    }
 }

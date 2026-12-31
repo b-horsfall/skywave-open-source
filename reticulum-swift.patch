@@ -227,7 +227,7 @@ index 00000000..21d89955
 +#endif /* DRIVER_SERIAL_AVAILABLE */
 diff --git a/Sources/CDriverSerial/include/DriverSerialClient.h b/Sources/CDriverSerial/include/DriverSerialClient.h
 new file mode 100644
-index 00000000..41c98dd8
+index 00000000..62c7e994
 --- /dev/null
 +++ b/Sources/CDriverSerial/include/DriverSerialClient.h
 @@ -0,0 +1,79 @@
@@ -238,7 +238,7 @@ index 00000000..41c98dd8
 +//
 +//  DriverSerialClient.h
 +//
-+//  The app's end of the Skywave serial driver's user client.
++//  The app's end of the Hail serial driver's user client.
 +//
 +//  This is C rather than Swift for one reason: the iOS SDK ships IOKit's
 +//  headers but no module map for them, so `import IOKit` does not exist for an
@@ -312,7 +312,7 @@ index 00000000..41c98dd8
 +#endif /* DriverSerialClient_h */
 diff --git a/Sources/CDriverSerial/include/DriverSerialProtocol.h b/Sources/CDriverSerial/include/DriverSerialProtocol.h
 new file mode 100644
-index 00000000..a4389932
+index 00000000..306965a1
 --- /dev/null
 +++ b/Sources/CDriverSerial/include/DriverSerialProtocol.h
 @@ -0,0 +1,51 @@
@@ -323,8 +323,8 @@ index 00000000..a4389932
 +//
 +//  DriverSerialProtocol.h
 +//
-+//  The contract between the Skywave serial driver (a DriverKit extension,
-+//  sources in SkywaveSerialDriver/ at the repository root) and the app.
++//  The contract between the Hail serial driver (a DriverKit extension,
++//  sources in HailSerialDriver/ at the repository root) and the app.
 +//
 +//  This is the only copy. The driver's sources include this file by relative
 +//  path, so the two sides cannot drift apart. It must stay plain C with no
@@ -338,7 +338,7 @@ index 00000000..a4389932
 +// The IOService name the app looks up. A DriverKit service is named after the
 +// IOUserClass of the personality that matched, so this must equal the driver's
 +// class name and the IOUserClass in the driver's Info.plist.
-+#define kDriverSerialServiceName "SkywaveSerialDriver"
++#define kDriverSerialServiceName "HailSerialDriver"
 +
 +// The most bytes one write or one read may carry. 4096 is the size IOKit
 +// passes inline as a "structure" argument; anything larger arrives in the
@@ -740,10 +740,138 @@ index ede62712..76db4d11 100644
 +    var description: String { data.hexString }
  }
 diff --git a/Sources/ReticulumSwift/Crypto/Identity.swift b/Sources/ReticulumSwift/Crypto/Identity.swift
-index e6797cda..97245d6e 100644
+index e6797cda..7ecc0c53 100644
 --- a/Sources/ReticulumSwift/Crypto/Identity.swift
 +++ b/Sources/ReticulumSwift/Crypto/Identity.swift
-@@ -590,13 +590,22 @@ public struct Identity {
+@@ -36,31 +36,19 @@ public struct Identity {
+     public let encryptionPrivateKey: Curve25519.KeyAgreement.PrivateKey?
+ 
+     /// X25519 public key for key agreement
+-    /// Stored directly for public-key-only identities
+-    private let _encryptionPublicKey: Curve25519.KeyAgreement.PublicKey?
+-
+-    /// X25519 public key for key agreement
+-    public var encryptionPublicKey: Curve25519.KeyAgreement.PublicKey {
+-        if let privateKey = encryptionPrivateKey {
+-            return privateKey.publicKey
+-        }
+-        return _encryptionPublicKey!
+-    }
++    ///
++    /// Stored for an identity with private keys too. Working it out from the
++    /// private key is a scalar multiplication, and `hash` needs both public
++    /// keys: with that done on every read, comparing a path table of 10,000
++    /// entries with one's own addresses took half a minute of a phone's core.
++    public let encryptionPublicKey: Curve25519.KeyAgreement.PublicKey
+ 
+     /// Ed25519 private key for signing
+     /// Nil for public-key-only identities (remote peers)
+     public let signingPrivateKey: Curve25519.Signing.PrivateKey?
+ 
+-    /// Stored signing public key for public-key-only identities
+-    private let _signingPublicKey: Curve25519.Signing.PublicKey?
+-
+-    /// Ed25519 public key for signature verification
+-    public var signingPublicKey: Curve25519.Signing.PublicKey {
+-        if let privateKey = signingPrivateKey {
+-            return privateKey.publicKey
+-        }
+-        return _signingPublicKey!
+-    }
++    /// Ed25519 public key for signature verification. Stored, as above.
++    public let signingPublicKey: Curve25519.Signing.PublicKey
+ 
+     /// Whether this identity has private keys (can sign)
+     public var hasPrivateKeys: Bool {
+@@ -100,10 +88,10 @@ public struct Identity {
+     ///
+     /// Creates fresh Ed25519 and X25519 keypairs using secure random generation.
+     public init() {
+-        self.encryptionPrivateKey = Curve25519.KeyAgreement.PrivateKey()
+-        self.signingPrivateKey = Curve25519.Signing.PrivateKey()
+-        self._encryptionPublicKey = nil
+-        self._signingPublicKey = nil
++        self.init(
++            encryptionPrivateKey: Curve25519.KeyAgreement.PrivateKey(),
++            signingPrivateKey: Curve25519.Signing.PrivateKey()
++        )
+     }
+ 
+     /// Create identity from existing private keys
+@@ -119,8 +107,8 @@ public struct Identity {
+     ) {
+         self.encryptionPrivateKey = encryptionPrivateKey
+         self.signingPrivateKey = signingPrivateKey
+-        self._encryptionPublicKey = nil
+-        self._signingPublicKey = nil
++        self.encryptionPublicKey = encryptionPrivateKey.publicKey
++        self.signingPublicKey = signingPrivateKey.publicKey
+     }
+ 
+     /// Create identity from raw private key bytes (32 bytes each)
+@@ -150,14 +138,10 @@ public struct Identity {
+             )
+         }
+ 
+-        self.encryptionPrivateKey = try Curve25519.KeyAgreement.PrivateKey(
+-            rawRepresentation: encryptionPrivateKeyBytes
+-        )
+-        self.signingPrivateKey = try Curve25519.Signing.PrivateKey(
+-            rawRepresentation: signingPrivateKeyBytes
++        self.init(
++            encryptionPrivateKey: try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: encryptionPrivateKeyBytes),
++            signingPrivateKey: try Curve25519.Signing.PrivateKey(rawRepresentation: signingPrivateKeyBytes)
+         )
+-        self._encryptionPublicKey = nil
+-        self._signingPublicKey = nil
+     }
+ 
+     /// Create identity from concatenated private key bytes (64 bytes total)
+@@ -178,14 +162,10 @@ public struct Identity {
+         let encPrivBytes = privateKeyBytes[privateKeyBytes.startIndex..<privateKeyBytes.startIndex + 32]
+         let sigPrivBytes = privateKeyBytes[privateKeyBytes.startIndex + 32..<privateKeyBytes.startIndex + 64]
+ 
+-        self.encryptionPrivateKey = try Curve25519.KeyAgreement.PrivateKey(
+-            rawRepresentation: encPrivBytes
++        self.init(
++            encryptionPrivateKey: try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: encPrivBytes),
++            signingPrivateKey: try Curve25519.Signing.PrivateKey(rawRepresentation: sigPrivBytes)
+         )
+-        self.signingPrivateKey = try Curve25519.Signing.PrivateKey(
+-            rawRepresentation: sigPrivBytes
+-        )
+-        self._encryptionPublicKey = nil
+-        self._signingPublicKey = nil
+     }
+ 
+     /// Create a public-key-only identity from raw public key bytes.
+@@ -209,10 +189,10 @@ public struct Identity {
+ 
+         self.encryptionPrivateKey = nil
+         self.signingPrivateKey = nil
+-        self._encryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
++        self.encryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
+             rawRepresentation: encryptionPubBytes
+         )
+-        self._signingPublicKey = try Curve25519.Signing.PublicKey(
++        self.signingPublicKey = try Curve25519.Signing.PublicKey(
+             rawRepresentation: signingPubBytes
+         )
+     }
+@@ -247,10 +227,10 @@ public struct Identity {
+ 
+         self.encryptionPrivateKey = nil
+         self.signingPrivateKey = nil
+-        self._encryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
++        self.encryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
+             rawRepresentation: encryptionPublicKey
+         )
+-        self._signingPublicKey = try Curve25519.Signing.PublicKey(
++        self.signingPublicKey = try Curve25519.Signing.PublicKey(
+             rawRepresentation: signingPublicKey
+         )
+     }
+@@ -590,13 +570,22 @@ public struct Identity {
      public func saveToKeychain(service: String, account: String) throws {
          let privateKeyData = try exportPrivateKeys()
  
@@ -977,11 +1105,11 @@ index e9934093..b84379d3 100644
                case .map(let dict) = container,
 diff --git a/Sources/ReticulumSwift/Crypto/Stamps.swift b/Sources/ReticulumSwift/Crypto/Stamps.swift
 new file mode 100644
-index 00000000..3f126721
+index 00000000..be438086
 --- /dev/null
 +++ b/Sources/ReticulumSwift/Crypto/Stamps.swift
-@@ -0,0 +1,343 @@
-+// Copyright (c) 2026 Skywave. Fixed-point stamp maths after Reticulum 1.6
+@@ -0,0 +1,349 @@
++// Copyright (c) 2026 Hail. Fixed-point stamp maths after Reticulum 1.6
 +// `RNS/Stamps.py`. Original Swift; behaviour checked against the Python reference
 +// (StampsTests carries vectors generated by RNS 1.6.0).
 +
@@ -1159,17 +1287,22 @@ index 00000000..3f126721
 +    /// Stamp link requests to destinations that announced a cost. On by default in 1.6.0.
 +    nonisolated(unsafe) public static var stampLinkRequests = true
 +    /// Stamp our own announces and path requests. Off by default in 1.6.0, on in 1.6.1, enforced
-+    /// by receivers in 1.6.2. Skywave turns them on now; a stamp is a one-time cost per destination.
++    /// by receivers in 1.6.2. Hail turns them on now; a stamp is a one-time cost per destination.
 +    nonisolated(unsafe) public static var stampAnnounces = true
 +    nonisolated(unsafe) public static var stampPathRequests = true
 +    public static let destinationValue = 25.0       // Transport.DESTINATION_VALUE
 +    public static let pathRequestValue = 15.8       // Transport.PR_VALUE
 +    public static let linkStampTimeout: TimeInterval = 15
++    /// The highest announced link cost worth starting on. Each try makes a
++    /// whole X25519 key, so a phone does an estimated 150,000 to 200,000 a second:
++    /// 22 (4 million tries on average) is already met in the 15 seconds less
++    /// than half the time, and more only empties the battery.
++    public static let highestLinkCostTried = 22.0
 +    public static let pathRequestStampTimeout: TimeInterval = 15
 +
 +    // MARK: Generation
 +
-+    /// Random-search a detached stamp on every core. Nil only if `shouldStop` fires.
++    /// Random-search a detached stamp on every core but one. Nil only if `shouldStop` fires.
 +    public static func generate(workblock: Data, cost: Double, size: Int = stampLength,
 +                                shouldStop: @escaping @Sendable () -> Bool = { false }) -> (stamp: Data, value: Double)? {
 +        guard cost >= 0, cost <= costCap else { return nil }
@@ -1242,7 +1375,8 @@ index 00000000..3f126721
 +    private static func search(shouldStop: @escaping @Sendable () -> Bool,
 +                               makeAttempt: @escaping @Sendable () -> () -> Data?) -> Data? {
 +        let box = Box()
-+        DispatchQueue.concurrentPerform(iterations: max(1, ProcessInfo.processInfo.activeProcessorCount)) { _ in
++        // One core stays free for everything else, as in `LXStamper`.
++        DispatchQueue.concurrentPerform(iterations: max(1, ProcessInfo.processInfo.activeProcessorCount - 1)) { _ in
 +            let attempt = makeAttempt()
 +            var n = 0
 +            while true {
@@ -3080,7 +3214,7 @@ index 9ea8673c..7fc605c5 100644
                  // RSSI poll failure is not critical
              }
 diff --git a/Sources/ReticulumSwift/Interfaces/BLE/CoreBluetoothBLEDriver.swift b/Sources/ReticulumSwift/Interfaces/BLE/CoreBluetoothBLEDriver.swift
-index 58f5e3c8..c57182d0 100644
+index 58f5e3c8..7973f7b1 100644
 --- a/Sources/ReticulumSwift/Interfaces/BLE/CoreBluetoothBLEDriver.swift
 +++ b/Sources/ReticulumSwift/Interfaces/BLE/CoreBluetoothBLEDriver.swift
 @@ -14,16 +14,93 @@
@@ -3150,7 +3284,7 @@ index 58f5e3c8..c57182d0 100644
 +        let newCentral = CBCentralManager(
 +            delegate: delegate,
 +            queue: queue,
-+            options: [CBCentralManagerOptionRestoreIdentifierKey: restoreIdentifier]
++            options: BluetoothRestoration.options(identifier: restoreIdentifier)
 +        )
 +        let newPeripheral = CBPeripheralManager(delegate: delegate, queue: queue)
 +        central = newCentral
@@ -3170,7 +3304,7 @@ index 58f5e3c8..c57182d0 100644
 +        let newCentral = CBCentralManager(
 +            delegate: delegate,
 +            queue: queue,
-+            options: [CBCentralManagerOptionRestoreIdentifierKey: restoreIdentifier]
++            options: BluetoothRestoration.options(identifier: restoreIdentifier)
 +        )
 +        central = newCentral
 +        return (newCentral, false)
@@ -4778,7 +4912,7 @@ index 00000000..c8b54481
 +}
 diff --git a/Sources/ReticulumSwift/Interfaces/I2P/SAM.swift b/Sources/ReticulumSwift/Interfaces/I2P/SAM.swift
 new file mode 100644
-index 00000000..3d525978
+index 00000000..5f6395f1
 --- /dev/null
 +++ b/Sources/ReticulumSwift/Interfaces/I2P/SAM.swift
 @@ -0,0 +1,566 @@
@@ -5121,7 +5255,7 @@ index 00000000..3d525978
 +
 +// MARK: - Client
 +
-+/// The command sequences Skywave needs, and nothing else from the spec.
++/// The command sequences Hail needs, and nothing else from the spec.
 +public enum SAM {
 +
 +    /// How long each step may take.
@@ -7464,7 +7598,7 @@ index 00000000..d8648f19
 +}
 +#endif
 diff --git a/Sources/ReticulumSwift/Interfaces/RNodeInterface.swift b/Sources/ReticulumSwift/Interfaces/RNodeInterface.swift
-index 2b4f8120..c9dda039 100644
+index 2b4f8120..865d2d8e 100644
 --- a/Sources/ReticulumSwift/Interfaces/RNodeInterface.swift
 +++ b/Sources/ReticulumSwift/Interfaces/RNodeInterface.swift
 @@ -8,17 +8,17 @@
@@ -7509,7 +7643,7 @@ index 2b4f8120..c9dda039 100644
  /// Example usage:
  /// ```swift
  /// let config = InterfaceConfig(
-@@ -58,6 +72,254 @@ import os
+@@ -58,6 +72,265 @@ import os
  /// try await interface.connect()
  /// try await interface.send(packetData)
  /// ```
@@ -7555,12 +7689,16 @@ index 2b4f8120..c9dda039 100644
 +    /// number presented as live is the same failure as a fabricated one.
 +    public static let freshness: TimeInterval = 6
 +
++    /// The battery and the board temperature come every fifth second (firmware
++    /// `PMU_R_INTERVAL`), later when the radio is busy. This rides out a missed one.
++    public static let slowFreshness: TimeInterval = 15
++
 +    private var signalAt: Date?
 +    private var batteryAt: Date?
 +    private var channelAt: Date?
 +
-+    private func fresh<T>(_ value: T?, _ stamp: Date?) -> T? {
-+        guard let value, let stamp, Date().timeIntervalSince(stamp) < Self.freshness else { return nil }
++    private func fresh<T>(_ value: T?, _ stamp: Date?, within limit: TimeInterval = RNodeRadioStats.freshness) -> T? {
++        guard let value, let stamp, Date().timeIntervalSince(stamp) < limit else { return nil }
 +        return value
 +    }
 +
@@ -7617,14 +7755,19 @@ index 2b4f8120..c9dda039 100644
 +    /// Signal-to-noise ratio of the last packet received, in dB.
 +    public var snr: Double? { lock.withLock { fresh(_snr, signalAt) } }
 +    /// Battery charge 0...100, or nil on a radio with no battery reporting.
-+    public var batteryPercent: Double? { lock.withLock { fresh(_batteryPercent, batteryAt) } }
++    public var batteryPercent: Double? { lock.withLock { fresh(_batteryPercent, batteryAt, within: Self.slowFreshness) } }
 +    /// The radio's own battery state byte, unmapped.
 +    ///
 +    /// Deliberately not a `Bool`. The firmware reports four states and the
 +    /// mapping is unverified against it — see `handleCmdStatBat`. A charging
 +    /// indicator that is inverted is worse than no indicator, so this stays raw
 +    /// until somebody can confirm it with a radio on a cable.
-+    public var batteryRawState: UInt8? { lock.withLock { fresh(_batteryRawState, batteryAt) } }
++    public var batteryRawState: UInt8? { lock.withLock { fresh(_batteryRawState, batteryAt, within: Self.slowFreshness) } }
++    /// The radio has sent channel reports, one a second, for half a minute and
++    /// no battery report among them. Firmware for some boards has none to send
++    /// (`HAS_PMU false`: the T1000-E's, and any board without a battery meter).
++    public var reportsNoBattery: Bool { lock.withLock { batteryAt == nil && channelReports >= 30 } }
++    private var channelReports = 0
 +    /// Share of the last short window spent transmitting, 0...100.
 +    public var airtimeShort: Double? { lock.withLock { fresh(_airtimeShort, channelAt) } }
 +    /// Share of the last long window spent transmitting, 0...100.
@@ -7695,7 +7838,7 @@ index 2b4f8120..c9dda039 100644
 +
 +    /// The radio's board temperature in °C. Only boards with a power chip
 +    /// send it, alongside the battery; nil everywhere else.
-+    public var temperature: Double? { lock.withLock { fresh(_temperature, temperatureAt) } }
++    public var temperature: Double? { lock.withLock { fresh(_temperature, temperatureAt, within: Self.slowFreshness) } }
 +
 +    /// Sent only when the band changes, so it isn't expired: the last one
 +    /// stands until the next, and `contentionAt` says how old it is.
@@ -7742,6 +7885,7 @@ index 2b4f8120..c9dda039 100644
 +            _noiseFloor = noiseFloor
 +            _interference = interference
 +            channelAt = Date()
++            channelReports += 1
 +        }
 +    }
 +
@@ -7757,6 +7901,7 @@ index 2b4f8120..c9dda039 100644
 +            _bytesSent = 0; _bytesReceived = 0; _firmwareVersion = nil
 +            _history = []
 +            signalAt = nil; batteryAt = nil; channelAt = nil
++            channelReports = 0
 +        }
 +    }
 +}
@@ -7764,7 +7909,7 @@ index 2b4f8120..c9dda039 100644
  public actor RNodeInterface: @preconcurrency NetworkInterface {
  
      // MARK: - Properties
-@@ -79,10 +341,84 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -79,10 +352,84 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
  
      /// Hardware MTU — matches Python RNodeInterface.HW_MTU
      public var hwMtu: Int { 508 }
@@ -7849,7 +7994,7 @@ index 2b4f8120..c9dda039 100644
      /// Exponential backoff calculator for reconnection (BLE-specific: 2s-30s)
      private let backoff: ExponentialBackoff
  
-@@ -95,11 +431,43 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -95,11 +442,43 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
      /// Current reconnection attempt (0 when not reconnecting)
      private var reconnectAttempt: Int = 0
  
@@ -7893,7 +8038,7 @@ index 2b4f8120..c9dda039 100644
      /// Total bytes sent through this interface
      public private(set) var bytesSent: UInt64 = 0
  
-@@ -109,6 +477,21 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -109,6 +488,21 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
      /// Description of the last connection error (for UI display)
      public private(set) var lastErrorDescription: String?
  
@@ -7915,7 +8060,7 @@ index 2b4f8120..c9dda039 100644
      // MARK: - RNode-Specific State
  
      /// Radio configuration (set via configureRadio before connect)
-@@ -229,23 +612,98 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -229,23 +623,98 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          self.delegate = delegate
      }
  
@@ -8019,7 +8164,7 @@ index 2b4f8120..c9dda039 100644
      // MARK: - Public API
  
      /// Configure radio parameters.
-@@ -273,6 +731,10 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -273,6 +742,10 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
  
          logger.error("[RNODE] connect() starting, host='\(self.config.host, privacy: .public)'")
          autoReconnect = true
@@ -8030,7 +8175,7 @@ index 2b4f8120..c9dda039 100644
          await transitionState(to: .connecting)
          await setupTransport()
      }
-@@ -284,11 +746,15 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -284,11 +757,15 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
      /// State transitions to disconnected.
      public func disconnect() async {
          autoReconnect = false
@@ -8046,7 +8191,7 @@ index 2b4f8120..c9dda039 100644
  
          // If online, send radio OFF and LEAVE commands
          if online {
-@@ -306,9 +772,15 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -306,9 +783,15 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
              }
          }
  
@@ -8064,7 +8209,7 @@ index 2b4f8120..c9dda039 100644
  
          // Reset all state
          online = false
-@@ -341,14 +813,32 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -341,14 +824,32 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
  
              logger.error("[RNODE] Sending directly via transport (\(data.count, privacy: .public) bytes)")
              // KISS-frame and send through transport
@@ -8098,7 +8243,7 @@ index 2b4f8120..c9dda039 100644
              processQueue()
          } else {
              // Queue if not ready
-@@ -367,6 +857,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -367,6 +868,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          guard let transport = transport else {
              throw InterfaceError.notConnected
          }
@@ -8106,7 +8251,7 @@ index 2b4f8120..c9dda039 100644
          try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
              transport.send(data) { error in
                  if let error = error {
-@@ -378,33 +869,96 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -378,33 +880,96 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          }
      }
  
@@ -8224,7 +8369,7 @@ index 2b4f8120..c9dda039 100644
              }
          }
  
-@@ -414,6 +968,25 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -414,6 +979,25 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          kissTransport.connect()
      }
  
@@ -8250,7 +8395,7 @@ index 2b4f8120..c9dda039 100644
      /// Handle transport state changes.
      private func handleTransportStateChange(_ transportState: TransportState) async {
          logger.error("[RNODE] Transport state: \(String(describing: transportState), privacy: .public)")
-@@ -422,6 +995,8 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -422,6 +1006,8 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
              // Transport disconnected - reset online/ready.
              online = false
              interfaceReady = false
@@ -8259,7 +8404,7 @@ index 2b4f8120..c9dda039 100644
              // isConfiguring will be cleared by configureDevice()'s defer block if it was running.
              // The reconnect loop polls isConfiguring, so it will detect the change and retry.
              // If not in a reconnect loop (e.g. mid-session BLE drop), start one.
-@@ -430,24 +1005,160 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -430,24 +1016,160 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
              }
  
          case .connecting:
@@ -8426,7 +8571,7 @@ index 2b4f8120..c9dda039 100644
              // isConfiguring will be cleared by configureDevice()'s defer if it was running.
              // If not in a reconnect cycle, start one.
              if !isConfiguring && autoReconnect {
-@@ -458,7 +1169,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -458,7 +1180,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
  
      // MARK: - Device Configuration
  
@@ -8435,7 +8580,7 @@ index 2b4f8120..c9dda039 100644
      ///
      /// Follows Python configure_device sequence (lines 424-467):
      /// 1. Reset radio state
-@@ -468,16 +1179,20 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -468,16 +1190,20 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
      /// 5. If radioConfig set: initialize radio and validate
      /// 6. Transition to connected state
      private func configureDevice() async {
@@ -8459,7 +8604,7 @@ index 2b4f8120..c9dda039 100644
  
          // Reset state AFTER the delay to clear any stale probe responses
          resetRadioState()
-@@ -508,10 +1223,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -508,10 +1234,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
                  logger.error("[RNODE] Detect handshake sent OK")
              } catch {
                  logger.error("[RNODE] Detect handshake FAILED: \(error.localizedDescription, privacy: .public)")
@@ -8472,7 +8617,7 @@ index 2b4f8120..c9dda039 100644
                      return
                  }
                  try? await Task.sleep(nanoseconds: 1_000_000_000)
-@@ -540,11 +1256,13 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -540,11 +1267,13 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
              }
          }
  
@@ -8487,7 +8632,7 @@ index 2b4f8120..c9dda039 100644
              return
          }
  
-@@ -572,10 +1290,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -572,10 +1301,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
                  try await validateRadioState()
                  logger.error("[RNODE] Radio validation passed")
              } catch {
@@ -8500,7 +8645,7 @@ index 2b4f8120..c9dda039 100644
                  return
              }
          } else {
-@@ -593,13 +1312,34 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -593,13 +1323,34 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
              logger.error("[RNODE] Framebuffer logo failed (non-fatal): \(error.localizedDescription, privacy: .public)")
          }
  
@@ -8535,7 +8680,7 @@ index 2b4f8120..c9dda039 100644
      }
  
      // MARK: - Framebuffer Display
-@@ -658,6 +1398,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -658,6 +1409,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          rStatSnr = nil
          rBatteryState = nil
          rBatteryPercent = nil
@@ -8543,7 +8688,7 @@ index 2b4f8120..c9dda039 100644
          rAirtimeShort = 0.0
          rAirtimeLong = 0.0
          rChannelLoadShort = 0.0
-@@ -696,6 +1437,8 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -696,6 +1448,8 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
              throw InterfaceError.notConnected
          }
  
@@ -8552,7 +8697,7 @@ index 2b4f8120..c9dda039 100644
          // Use sendRaw since this is pre-built KISS frames
          try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
              transport.sendRaw(detectCommand) { error in
-@@ -708,6 +1451,78 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -708,6 +1462,78 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          }
      }
  
@@ -8631,7 +8776,7 @@ index 2b4f8120..c9dda039 100644
      /// Delay between radio config commands (150ms, matches Python CONFIG_DELAY).
      private let configDelay: UInt64 = 150_000_000
  
-@@ -765,23 +1580,75 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -765,23 +1591,75 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
  
      /// Validate radio state by comparing echoed values to requested values.
      ///
@@ -8717,7 +8862,7 @@ index 2b4f8120..c9dda039 100644
              let freqDiff = abs(Int64(config.frequency) - Int64(rFreq))
              if freqDiff > 100 {
                  throw RNodeError.radioConfigFailed("Frequency mismatch: expected \(config.frequency) Hz, got \(rFreq) Hz (diff: \(freqDiff) Hz)")
-@@ -791,7 +1658,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -791,7 +1669,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          }
  
          // Validate bandwidth (exact match)
@@ -8726,7 +8871,7 @@ index 2b4f8120..c9dda039 100644
              if config.bandwidth != rBw {
                  throw RNodeError.radioConfigFailed("Bandwidth mismatch: expected \(config.bandwidth) Hz, got \(rBw) Hz")
              }
-@@ -800,7 +1667,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -800,7 +1678,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          }
  
          // Validate TX power (exact match)
@@ -8735,7 +8880,7 @@ index 2b4f8120..c9dda039 100644
              if config.txPower != rTx {
                  throw RNodeError.radioConfigFailed("TX power mismatch: expected \(config.txPower) dBm, got \(rTx) dBm")
              }
-@@ -809,7 +1676,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -809,7 +1687,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          }
  
          // Validate spreading factor (exact match)
@@ -8744,7 +8889,7 @@ index 2b4f8120..c9dda039 100644
              if config.spreadingFactor != rSpread {
                  throw RNodeError.radioConfigFailed("Spreading factor mismatch: expected \(config.spreadingFactor), got \(rSpread)")
              }
-@@ -817,8 +1684,21 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -817,8 +1695,21 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
              throw RNodeError.radioConfigFailed("No spreading factor echo received from RNode")
          }
  
@@ -8767,7 +8912,7 @@ index 2b4f8120..c9dda039 100644
              if rSt != RNodeConstants.RADIO_STATE_ON {
                  throw RNodeError.radioConfigFailed("Radio state is not ON: got state \(rSt)")
              }
-@@ -837,6 +1717,8 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -837,6 +1728,8 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
              throw InterfaceError.notConnected
          }
  
@@ -8776,7 +8921,7 @@ index 2b4f8120..c9dda039 100644
          try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
              transport.sendCommand(command, payload: payload) { error in
                  if let error = error {
-@@ -922,6 +1804,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -922,6 +1815,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          guard online else { return }
  
          bytesReceived += UInt64(data.count)
@@ -8788,7 +8933,7 @@ index 2b4f8120..c9dda039 100644
  
          // Clear per-packet stats (Python process_incoming line 704)
          rStatRssi = nil
-@@ -998,10 +1885,20 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -998,10 +1896,20 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          case RNodeConstants.CMD_RESET:
              handleCmdReset(payload)
  
@@ -8812,7 +8957,7 @@ index 2b4f8120..c9dda039 100644
               RNodeConstants.CMD_FB_READ,
               RNodeConstants.CMD_DISP_READ,
               RNodeConstants.CMD_RANDOM:
-@@ -1033,6 +1930,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -1033,6 +1941,7 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          guard payload.count >= 2 else { return }
          majVersion = payload[0]
          minVersion = payload[1]
@@ -8820,7 +8965,7 @@ index 2b4f8120..c9dda039 100644
          logger.info("Firmware version: \(self.majVersion, privacy: .public).\(self.minVersion, privacy: .public)")
      }
  
-@@ -1122,24 +2020,46 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -1122,24 +2031,46 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          rCurrentRssi      = Int(payload[8]) - 157
          rNoiseFloor       = Int(payload[9]) - 157
          rInterference     = payload[10] == 0xFF ? nil : Int(payload[10]) - 157
@@ -8867,7 +9012,7 @@ index 2b4f8120..c9dda039 100644
      }
  
      private func handleCmdReady() {
-@@ -1153,10 +2073,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -1153,10 +2084,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
  
          switch errorCode {
          case RNodeConstants.ERROR_INITRADIO:
@@ -8881,7 +9026,7 @@ index 2b4f8120..c9dda039 100644
  
          case RNodeConstants.ERROR_TXFAILED:
              // Log but stay connected
-@@ -1189,8 +2110,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -1189,8 +2121,11 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
          guard !payload.isEmpty else { return }
          // ESP32 reset detection (Python line 1127-1131)
          if payload[0] == 0xF8 && platform == RNodeConstants.PLATFORM_ESP32 && online {
@@ -8894,7 +9039,7 @@ index 2b4f8120..c9dda039 100644
          }
      }
  
-@@ -1218,6 +2142,46 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -1218,6 +2153,46 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
  
      // MARK: - Reconnection Logic
  
@@ -8941,7 +9086,7 @@ index 2b4f8120..c9dda039 100644
      /// Start the reconnection loop.
      ///
      /// This runs until reconnection succeeds or disconnect() is called.
-@@ -1274,11 +2238,8 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -1274,11 +2249,8 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
                  if Task.isCancelled { return }
  
                  // Check if configure succeeded
@@ -8955,7 +9100,7 @@ index 2b4f8120..c9dda039 100644
  
                  // Configure failed or timed out — retry
                  await self.incrementReconnectAttempt()
-@@ -1298,29 +2259,216 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
+@@ -1298,29 +2270,216 @@ public actor RNodeInterface: @preconcurrency NetworkInterface {
  
      /// Attempt a single reconnection.
      private func attemptReconnect() async {
@@ -9182,7 +9327,7 @@ index 2b4f8120..c9dda039 100644
      }
  
      // MARK: - State Transition
-@@ -1422,5 +2570,3 @@ private let columbaFramebufferData: Data = Data([
+@@ -1422,5 +2581,3 @@ private let columbaFramebufferData: Data = Data([
      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
  ])
@@ -10448,7 +10593,7 @@ index b9af9971..dd7ee556 100644
 +    }
 +}
 diff --git a/Sources/ReticulumSwift/Link/Link.swift b/Sources/ReticulumSwift/Link/Link.swift
-index 3f31e79d..d7a329de 100644
+index 3f31e79d..16cc6630 100644
 --- a/Sources/ReticulumSwift/Link/Link.swift
 +++ b/Sources/ReticulumSwift/Link/Link.swift
 @@ -21,17 +21,19 @@ import os.log
@@ -10585,7 +10730,25 @@ index 3f31e79d..d7a329de 100644
      /// Callback for sending packets (set by transport integration)
      var sendCallback: ((Data) async throws -> Void)?
  
-@@ -207,6 +277,133 @@ public actor Link {
+@@ -204,9 +274,151 @@ public actor Link {
+     /// Outbound resources indexed by resource hash
+     private var outboundResources: [Data: Resource] = [:]
+ 
++    /// The transfer whose turn it is, named by its head. One at a time, as
++    /// Python sends them (`Resource.__advertise_job` waits for
++    /// `link.ready_for_new_resource()`): its receiver hands every part to every
++    /// transfer on the link, and one that has just been proven falls back to
++    /// "transferring" and is never delivered.
++    private var currentTransfer: Resource?
++
++    /// Transfers built and waiting for that one to end, first come first
++    /// served. They are in `outboundResources` too, `.queued`, where no
++    /// deadline runs.
++    private var waitingTransfers: [Data] = []
++
++    /// The last offer got no answer, so neither would those behind it.
++    private var lastOfferUnanswered = false
++
      /// Inbound resources indexed by resource hash
      private var inboundResources: [Data: Resource] = [:]
  
@@ -10719,7 +10882,7 @@ index 3f31e79d..d7a329de 100644
      // MARK: - Identity
  
      // MARK: - Close Callback
-@@ -226,7 +423,7 @@ public actor Link {
+@@ -226,7 +438,7 @@ public actor Link {
  
      /// Generic per-link packet callback matching Python's link.set_packet_callback().
      /// Called for context 0x00 (DATA) packets before LXMF routing.
@@ -10728,7 +10891,7 @@ index 3f31e79d..d7a329de 100644
      private var packetCallback: (@Sendable (Data, Packet) async -> Void)?
  
      /// Whether a packet callback is registered on this link.
-@@ -282,7 +479,8 @@ public actor Link {
+@@ -282,7 +494,8 @@ public actor Link {
      ///   - destination: Target destination for the link
      ///   - identity: Local identity for authentication
      ///   - hwMtu: Hardware MTU of the next-hop interface (signals MTU in LINKREQUEST)
@@ -10738,7 +10901,7 @@ index 3f31e79d..d7a329de 100644
          self.destination = destination
          self.localIdentity = identity
          self.initiator = true
-@@ -293,7 +491,13 @@ public actor Link {
+@@ -293,7 +506,13 @@ public actor Link {
              mtu: UInt32(signaledMtu),
              mode: LinkConstants.MODE_DEFAULT
          )
@@ -10753,7 +10916,7 @@ index 3f31e79d..d7a329de 100644
      }
  
      /// Create link with known ephemeral keys (for testing).
-@@ -486,7 +690,7 @@ public actor Link {
+@@ -486,7 +705,7 @@ public actor Link {
      public var stateUpdates: AsyncStream<LinkState> {
          AsyncStream { continuation in
              self.stateContinuation = continuation
@@ -10762,7 +10925,7 @@ index 3f31e79d..d7a329de 100644
  
              continuation.onTermination = { @Sendable _ in
                  // Cleanup if needed
-@@ -515,9 +719,40 @@ public actor Link {
+@@ -515,9 +734,40 @@ public actor Link {
          let linkIdHex = linkId.prefix(8).map { String(format: "%02x", $0) }.joined()
          linkLogger.info("Link \(linkIdHex, privacy: .public) transitioning: \(String(describing: self.state), privacy: .public) -> \(String(describing: newState), privacy: .public)")
          state = newState
@@ -10803,7 +10966,7 @@ index 3f31e79d..d7a329de 100644
      // MARK: - Handshake
  
      /// Get the LINKREQUEST packet to send.
-@@ -562,16 +797,26 @@ public actor Link {
+@@ -562,16 +812,26 @@ public actor Link {
      /// it triggers the responder's link_established callback, completing the
      /// handshake from the responder's perspective.
      ///
@@ -10833,7 +10996,7 @@ index 3f31e79d..d7a329de 100644
              linkLogger.error("Not in handshake state, currently \(String(describing: self.state), privacy: .public)")
              throw LinkError.invalidState(expected: "handshake", actual: "\(state)")
          }
-@@ -616,15 +861,32 @@ public actor Link {
+@@ -616,15 +876,32 @@ public actor Link {
          try deriveSharedKey()
          linkLogger.info("Shared key derived successfully")
  
@@ -10866,7 +11029,7 @@ index 3f31e79d..d7a329de 100644
          try await sendLRRTT()
          linkLogger.debug("LRRTT sent")
  
-@@ -814,13 +1076,30 @@ public actor Link {
+@@ -814,13 +1091,30 @@ public actor Link {
  
          do {
              let plaintext = try token.decrypt(ciphertext)
@@ -10898,7 +11061,7 @@ index 3f31e79d..d7a329de 100644
      // MARK: - Send Callback
  
      /// Set the callback for sending packets over the link.
-@@ -839,6 +1118,10 @@ public actor Link {
+@@ -839,6 +1133,10 @@ public actor Link {
          attachedInterfaceId = id
      }
  
@@ -10909,15 +11072,15 @@ index 3f31e79d..d7a329de 100644
      #if DEBUG
      /// Test-only helper that forces the link's state without running the
      /// full LRRTT handshake. Skips the `transitionState` validity guard
-@@ -985,10 +1268,118 @@ public actor Link {
+@@ -985,10 +1283,153 @@ public actor Link {
                  guard !Task.isCancelled else { break }
  
                  await self.checkLiveness()
 +                await self.startResourceSweep()
-             }
-         }
-     }
- 
++            }
++        }
++    }
++
 +    /// Check transfer deadlines every quarter second until no transfer is left.
 +    ///
 +    /// The deadlines are often shorter than the five seconds between liveness
@@ -10929,13 +11092,14 @@ index 3f31e79d..d7a329de 100644
 +            while !Task.isCancelled {
 +                try? await Task.sleep(for: .milliseconds(250))
 +                guard !Task.isCancelled, let self, await self.sweepWhileTransferring() else { return }
-+            }
-+        }
-+    }
-+
+             }
+         }
+     }
+ 
 +    /// One pass. False when there is nothing left to watch.
 +    private func sweepWhileTransferring() async -> Bool {
 +        await sweepResourceDeadlines()
++        if await currentTransfer?.state.isTerminal ?? true { await offerNextTransfer() }
 +        if state.isEstablished, !(outboundResources.isEmpty && inboundResources.isEmpty) { return true }
 +        resourceSweepTask = nil
 +        return false
@@ -10981,7 +11145,7 @@ index 3f31e79d..d7a329de 100644
 +            // attachment over a megabyte.
 +            let toConclude = dropOutboundTransfer(of: hash) ?? resource
 +            await toConclude.concludeLinkClosed()
-+            await resourceCallbacks?.resourceConcluded(toConclude)
++            await concludeOutbound(toConclude)
 +        }
 +
 +        for (hash, resource) in inboundResources {
@@ -11008,6 +11172,40 @@ index 3f31e79d..d7a329de 100644
 +        updateInboundHeld()
 +    }
 +
++    /// Report the end of an outbound transfer, and give the next one its turn.
++    ///
++    /// Reported first: a listener that closes the link over it leaves nothing
++    /// to offer.
++    private func concludeOutbound(_ head: Resource) async {
++        lastOfferUnanswered = await head.offerWentUnanswered
++        await resourceCallbacks?.resourceConcluded(head)
++        guard currentTransfer === head || currentTransfer == nil else { return }
++        currentTransfer = nil
++        await offerNextTransfer()
++    }
++
++    /// Advertise the transfer that has waited longest, once none is running.
++    private func offerNextTransfer() async {
++        if let currentTransfer, await !currentTransfer.state.isTerminal { return }
++        while state.isEstablished, !waitingTransfers.isEmpty {
++            let hash = waitingTransfers.removeFirst()
++            guard let resource = outboundResources[hash] else { continue }
++            currentTransfer = resource
++            do {
++                try await resource.sendAdvertisement(linkMDU: LinkConstants.LINK_MDU)
++                return
++            } catch {
++                linkLogger.error("Advertising a waiting resource failed: \(error, privacy: .public); concluding it")
++                outboundResources.removeValue(forKey: hash)
++                outboundSegmentChains.removeValue(forKey: hash)
++                await resource.concludeLinkClosed()
++                await resourceCallbacks?.resourceConcluded(resource)
++                guard currentTransfer === resource else { return }
++                currentTransfer = nil
++            }
++        }
++    }
++
 +    /// Forget every segment of the split transfer that `hash` belongs to.
 +    ///
 +    /// - Returns: The transfer's head, which stands for all of it, or nil if
@@ -11028,7 +11226,7 @@ index 3f31e79d..d7a329de 100644
      /// Check link liveness and transition to stale/closed if needed.
      ///
      /// Called periodically by the watchdog task. Detects stale links based
-@@ -1029,6 +1420,49 @@ public actor Link {
+@@ -1029,6 +1470,49 @@ public actor Link {
          watchdogTask = nil
      }
  
@@ -11078,7 +11276,7 @@ index 3f31e79d..d7a329de 100644
      // MARK: - Teardown
  
      /// Close the link.
-@@ -1069,6 +1503,65 @@ public actor Link {
+@@ -1069,6 +1553,68 @@ public actor Link {
              }
          }
  
@@ -11106,6 +11304,9 @@ index 3f31e79d..d7a329de 100644
 +        }
 +
 +        outboundResources.removeAll()
++        waitingTransfers.removeAll()
++        currentTransfer = nil
++        let behindSilence = lastOfferUnanswered
 +        inboundResources.removeAll()
 +        outboundSegmentChains.removeAll()
 +        upcomingSegments.values.forEach { $0.task.cancel() }
@@ -11124,7 +11325,7 @@ index 3f31e79d..d7a329de 100644
 +            let callbacks = resourceCallbacks
 +            Task {
 +                for resource in stranded {
-+                    await resource.concludeLinkClosed()
++                    await resource.concludeLinkClosed(behindSilence: behindSilence)
 +                    await callbacks?.resourceConcluded(resource)
 +                }
 +            }
@@ -11144,7 +11345,7 @@ index 3f31e79d..d7a329de 100644
          stopKeepalive()
          stopWatchdog()
  
-@@ -1084,6 +1577,87 @@ public actor Link {
+@@ -1084,6 +1630,87 @@ public actor Link {
  
      // MARK: - Resource Management
  
@@ -11232,7 +11433,7 @@ index 3f31e79d..d7a329de 100644
      /// Set the resource acceptance strategy.
      ///
      /// - Parameter strategy: ResourceStrategy to use
-@@ -1136,6 +1710,15 @@ public actor Link {
+@@ -1136,6 +1763,15 @@ public actor Link {
          try await sendCallback(packet.encode())
      }
  
@@ -11248,7 +11449,7 @@ index 3f31e79d..d7a329de 100644
      /// Prove a received packet over the link. Mirrors Python's
      /// `RNS.Link.prove_packet`: signs the packet's full hash with the
      /// destination identity's signing key (the responder reuses
-@@ -1200,24 +1783,143 @@ public actor Link {
+@@ -1200,24 +1836,151 @@ public actor Link {
      ///
      /// - Parameters:
      ///   - data: Data to transfer as a resource
@@ -11326,6 +11527,15 @@ index 3f31e79d..d7a329de 100644
 +            )
 +        }
 +
++        startResourceSweep()
++        // Another transfer has the link: this one is offered when it ends.
++        guard currentTransfer == nil, waitingTransfers.isEmpty else {
++            waitingTransfers.append(hash)
++            linkLogger.info("Resource \(hashHex, privacy: .public) waits its turn, \(self.waitingTransfers.count, privacy: .public) waiting")
++            return resource
++        }
++        currentTransfer = resource
++
 +        // Inserted, then advertised — and a throw in between strands the whole
 +        // transfer, exactly as it did mid-chain in `advanceSegmentChain`.
 +        //
@@ -11344,7 +11554,6 @@ index 3f31e79d..d7a329de 100644
 +        // resource that times out, and it is what lets LXMF's
 +        // `handleOutboundResourceFailed` see the conclusion on the first attempt
 +        // rather than the eighth.
-+        startResourceSweep()
 +        do {
 +            try await resource.sendAdvertisement(linkMDU: LinkConstants.LINK_MDU)
 +        } catch {
@@ -11352,7 +11561,7 @@ index 3f31e79d..d7a329de 100644
 +            outboundResources.removeValue(forKey: hash)
 +            outboundSegmentChains.removeValue(forKey: hash)
 +            await resource.concludeLinkClosed()
-+            await resourceCallbacks?.resourceConcluded(resource)
++            await concludeOutbound(resource)
 +            throw error
 +        }
 +        linkLogger.info("Advertisement sent for resource \(hashHex, privacy: .public)")
@@ -11396,7 +11605,7 @@ index 3f31e79d..d7a329de 100644
          )
  
          // Set send callback that creates proper link DATA packets
-@@ -1228,47 +1930,230 @@ public actor Link {
+@@ -1228,47 +1991,230 @@ public actor Link {
              try await self.sendResourcePacket(packetData)
          }
  
@@ -11545,7 +11754,7 @@ index 3f31e79d..d7a329de 100644
 +            linkLogger.error("Preparing segment \(nextIndex, privacy: .public)/\(chain.totalSegments, privacy: .public) failed: \(error, privacy: .public); concluding the transfer head")
 +            outboundResources.removeValue(forKey: chain.originalHash)
 +            await chain.head.concludeLinkClosed()
-+            await resourceCallbacks?.resourceConcluded(chain.head)
++            await concludeOutbound(chain.head)
 +            throw error
 +        }
 +
@@ -11646,14 +11855,14 @@ index 3f31e79d..d7a329de 100644
 +            linkLogger.error("Advertising segment \(nextIndex, privacy: .public)/\(chain.totalSegments, privacy: .public) failed: \(error, privacy: .public); concluding the transfer head")
 +            _ = dropOutboundTransfer(of: segmentHash)
 +            await chain.head.concludeLinkClosed()
-+            await resourceCallbacks?.resourceConcluded(chain.head)
++            await concludeOutbound(chain.head)
 +            throw error
 +        }
 +        linkLogger.info("Advertised segment \(nextIndex, privacy: .public)/\(chain.totalSegments, privacy: .public)")
      }
  
      /// Send a resource packet as a proper link DATA packet.
-@@ -1325,10 +2210,66 @@ public actor Link {
+@@ -1325,10 +2271,66 @@ public actor Link {
          )
  
          guard let send = sendCallback else { throw LinkError.notActive }
@@ -11721,7 +11930,7 @@ index 3f31e79d..d7a329de 100644
      /// Handle incoming resource packet.
      ///
      /// Routes resource packets to the appropriate handler based on context.
-@@ -1339,9 +2280,26 @@ public actor Link {
+@@ -1339,9 +2341,26 @@ public actor Link {
      ///   - context: Resource packet context (0x01-0x07) from wire packet
      ///   - data: Packet payload (no context byte)
      public func handleResourcePacket(context: UInt8, data: Data) async {
@@ -11749,7 +11958,7 @@ index 3f31e79d..d7a329de 100644
          switch context {
          case ResourcePacketContext.resource:             // 0x01 - RESOURCE data part
              await handleResourceData(data)
-@@ -1380,13 +2338,46 @@ public actor Link {
+@@ -1380,13 +2399,46 @@ public actor Link {
              let advReqId = advertisement.requestId?.prefix(8).map { String(format: "%02x", $0) }.joined() ?? "nil"
              resourceDebugLog("ADV: size=\(advertisement.dataSize), parts=\(advertisement.numParts), reqId=\(advReqId), segments=\(advertisement.totalSegments)")
  
@@ -11797,7 +12006,7 @@ index 3f31e79d..d7a329de 100644
              if let reqId = advertisement.requestId,
                 pendingRequests.contains(where: { $0.requestId == reqId }) {
                  resourceDebugLog("ADV: Auto-accepting response resource for pending request \(reqId.prefix(8).map { String(format: "%02x", $0) }.joined())")
-@@ -1401,15 +2392,38 @@ public actor Link {
+@@ -1401,15 +2453,38 @@ public actor Link {
                  case .acceptApp:
                      if let callbacks = resourceCallbacks {
                          shouldAccept = await callbacks.resourceAdvertised(resource)
@@ -11838,7 +12047,7 @@ index 3f31e79d..d7a329de 100644
                  inboundResources[hash] = resource
                  let hashHex = hash.prefix(8).map { String(format: "%02x", $0) }.joined()
                  resourceDebugLog("ACCEPT: resource \(hashHex), size=\(advertisement.dataSize), parts=\(advertisement.numParts)")
-@@ -1438,12 +2452,33 @@ public actor Link {
+@@ -1438,12 +2513,33 @@ public actor Link {
                      return try token.decrypt(ciphertext)
                  }
  
@@ -11873,7 +12082,7 @@ index 3f31e79d..d7a329de 100644
                  try await resource.reject()
              }
          } catch {
-@@ -1499,25 +2534,85 @@ public actor Link {
+@@ -1499,25 +2595,85 @@ public actor Link {
                  await resource.transitionToTransferring()
              }
  
@@ -11965,7 +12174,7 @@ index 3f31e79d..d7a329de 100644
              }
              linkLogger.info("Sent \(sentCount, privacy: .public) parts, \(missCount, privacy: .public) hash misses for \(resHashHex, privacy: .public)")
  
-@@ -1552,6 +2647,9 @@ public actor Link {
+@@ -1552,6 +2708,9 @@ public actor Link {
                  }
              }
  
@@ -11975,7 +12184,7 @@ index 3f31e79d..d7a329de 100644
              return
          }
  
-@@ -1569,24 +2667,152 @@ public actor Link {
+@@ -1569,24 +2728,152 @@ public actor Link {
          guard data.count > 0 else { return }
  
          // Find the inbound resource that's currently transferring
@@ -12135,7 +12344,7 @@ index 3f31e79d..d7a329de 100644
  
                      // If this resource is a response to a pending request,
                      // deliver the assembled data as the request response.
-@@ -1596,6 +2822,14 @@ public actor Link {
+@@ -1596,6 +2883,14 @@ public actor Link {
                          let reqHex = reqId.prefix(8).map { String(format: "%02x", $0) }.joined()
                          resourceDebugLog("DELIVER: response resource for request \(reqHex), data=\(assembledData.count)B")
                          linkLogger.info("Response resource complete for request \(reqHex, privacy: .public), data=\(assembledData.count, privacy: .public) bytes")
@@ -12150,7 +12359,7 @@ index 3f31e79d..d7a329de 100644
                          // Unpack msgpack([requestId, responseData]) and deliver
                          if let value = try? unpackMsgPack(assembledData),
                             case .array(let elements) = value,
-@@ -1612,13 +2846,31 @@ public actor Link {
+@@ -1612,13 +2907,31 @@ public actor Link {
  
                      // Notify callback
                      await resourceCallbacks?.resourceConcluded(resource)
@@ -12185,7 +12394,7 @@ index 3f31e79d..d7a329de 100644
              }
          }
      }
-@@ -1638,23 +2890,78 @@ public actor Link {
+@@ -1638,23 +2951,78 @@ public actor Link {
          }
  
          let proofHash = data.prefix(32)
@@ -12224,9 +12433,13 @@ index 3f31e79d..d7a329de 100644
                  do {
 -                    // Mark as complete
                      try await resource.transitionState(to: .awaitingProof)
-+
-+                    // Remove from tracking
-+                    outboundResources.removeValue(forKey: hash)
+-                    try await resource.transitionState(to: .complete)
+-
+-                    // Notify callback
+-                    await resourceCallbacks?.resourceConcluded(resource)
+ 
+                     // Remove from tracking
+                     outboundResources.removeValue(forKey: hash)
 +                    segmentsOnFastLink.remove(hash)
 +
 +                    // A split transfer only concludes once its final segment is
@@ -12252,24 +12465,21 @@ index 3f31e79d..d7a329de 100644
 +                        // Final segment proven — conclude the transfer against
 +                        // the head resource the caller is holding.
 +                        try await chain.head.transitionState(to: .complete)
-+                        await resourceCallbacks?.resourceConcluded(chain.head)
++                        await concludeOutbound(chain.head)
 +                        return
 +                    }
 +
-                     try await resource.transitionState(to: .complete)
- 
-                     // Notify callback
-                     await resourceCallbacks?.resourceConcluded(resource)
--
--                    // Remove from tracking
--                    outboundResources.removeValue(forKey: hash)
++                    try await resource.transitionState(to: .complete)
++
++                    // Notify callback
++                    await concludeOutbound(resource)
                  } catch {
 -                    // State transition failed
 +                    linkLogger.error("Resource proof handling failed: \(error, privacy: .public)")
                  }
                  return
              }
-@@ -1693,11 +3000,12 @@ public actor Link {
+@@ -1693,11 +3061,12 @@ public actor Link {
              return
          }
  
@@ -12285,7 +12495,7 @@ index 3f31e79d..d7a329de 100644
          default:
              linkLogger.error("Invalid segment number in HMU")
              return
-@@ -1729,11 +3037,15 @@ public actor Link {
+@@ -1729,25 +3098,27 @@ public actor Link {
              let rejectHash = data.prefix(32)
              for (hash, resource) in outboundResources {
                  if let resourceHash = await resource.hash, Data(rejectHash) == resourceHash {
@@ -12301,12 +12511,15 @@ index 3f31e79d..d7a329de 100644
 +                    let concluded = dropOutboundTransfer(of: hash) ?? resource
 +                    try? await concluded.transitionState(to: .rejected)
                      outboundResources.removeValue(forKey: hash)
-+                    await resourceCallbacks?.resourceConcluded(concluded)
++                    await concludeOutbound(concluded)
                      return
                  }
              }
-@@ -1743,11 +3055,9 @@ public actor Link {
-         if let (hash, resource) = outboundResources.first {
+         }
+ 
+         // Fallback: reject most recently advertised resource
+-        if let (hash, resource) = outboundResources.first {
++        if let (hash, resource) = outboundResources.first(where: { !waitingTransfers.contains($0.key) }) {
              let resourceState = await resource.state
              if resourceState == .advertised {
 -                do {
@@ -12315,11 +12528,11 @@ index 3f31e79d..d7a329de 100644
 -                } catch {}
 +                try? await resource.transitionState(to: .rejected)
                  outboundResources.removeValue(forKey: hash)
-+                await resourceCallbacks?.resourceConcluded(resource)
++                await concludeOutbound(resource)
              }
          }
      }
-@@ -1766,11 +3076,10 @@ public actor Link {
+@@ -1766,11 +3137,10 @@ public actor Link {
              // Check outbound resources
              for (hash, resource) in outboundResources {
                  if let resourceHash = await resource.hash, Data(cancelHash) == resourceHash {
@@ -12330,11 +12543,11 @@ index 3f31e79d..d7a329de 100644
 +                    let concluded = dropOutboundTransfer(of: hash) ?? resource
 +                    try? await concluded.transitionState(to: .cancelled)
                      outboundResources.removeValue(forKey: hash)
-+                    await resourceCallbacks?.resourceConcluded(concluded)
++                    await concludeOutbound(concluded)
                      return
                  }
              }
-@@ -1778,11 +3087,14 @@ public actor Link {
+@@ -1778,11 +3148,14 @@ public actor Link {
              // Check inbound resources
              for (hash, resource) in inboundResources {
                  if let resourceHash = await resource.hash, Data(cancelHash) == resourceHash {
@@ -12353,7 +12566,7 @@ index 3f31e79d..d7a329de 100644
                      return
                  }
              }
-@@ -1817,6 +3129,15 @@ public actor Link {
+@@ -1817,6 +3190,15 @@ public actor Link {
          }
      }
  
@@ -12369,7 +12582,7 @@ index 3f31e79d..d7a329de 100644
      /// Handle response resource for a pending request.
      ///
      /// Called when a large response arrives as a Resource transfer.
-@@ -1881,7 +3202,16 @@ public actor Link {
+@@ -1881,7 +3263,16 @@ public actor Link {
              return
          }
  
@@ -12436,6 +12649,108 @@ index a40cce7a..564054ab 100644
          do {
              self.peerEncryptionPublicKey = try Curve25519.KeyAgreement.PublicKey(
                  rawRepresentation: encPubkeyBytes
+diff --git a/Sources/ReticulumSwift/Link/LinkRequest.swift b/Sources/ReticulumSwift/Link/LinkRequest.swift
+index 51237849..ee59e3d4 100644
+--- a/Sources/ReticulumSwift/Link/LinkRequest.swift
++++ b/Sources/ReticulumSwift/Link/LinkRequest.swift
+@@ -47,17 +47,22 @@ public struct LinkRequest: Sendable {
+     /// MTU signaling data (3 bytes)
+     public let signaling: Data
+ 
+-    // MARK: - Computed Properties
++    // MARK: - Worked out once
++    //
++    // CryptoKit derives a public key from the private one each time it is asked,
++    // and a link reads its ID for every packet. In a call that was 4.5% of the
++    // processor.
+ 
+     /// Ephemeral X25519 public key for ECDH key agreement
+-    public var ephemeralEncryptionPublicKey: Curve25519.KeyAgreement.PublicKey {
+-        ephemeralEncryptionPrivateKey.publicKey
+-    }
++    public let ephemeralEncryptionPublicKey: Curve25519.KeyAgreement.PublicKey
+ 
+     /// Ephemeral Ed25519 public key
+-    public var ephemeralSigningPublicKey: Curve25519.Signing.PublicKey {
+-        ephemeralSigningPrivateKey.publicKey
+-    }
++    public let ephemeralSigningPublicKey: Curve25519.Signing.PublicKey
++
++    /// LINKREQUEST packet data (67 bytes).
++    ///
++    /// Format: `enc_pubkey(32) || sig_pubkey(32) || signaling(3)`
++    public let requestData: Data
+ 
+     /// Link ID calculated from the LINKREQUEST packet's hashable part.
+     ///
+@@ -77,10 +82,11 @@ public struct LinkRequest: Sendable {
+     /// ```
+     /// (raw[0] & 0x0F) + raw[2:]  # masked header byte + dest + context + data
+     /// ```
+-    public var linkId: Data {
++    public let linkId: Data
++
++    private static func linkId(for destination: Destination, requestData: Data) -> Data {
+         // Build the packet to get its raw bytes
+-        let pkt = packet()
+-        let raw = pkt.encode()
++        let raw = packet(to: destination, requestData: requestData).encode()
+ 
+         // Compute hashable part for HEADER_1:
+         // - First byte masked to lower 4 bits
+@@ -114,10 +120,10 @@ public struct LinkRequest: Sendable {
+         destination: Destination,
+         signaling: Data = LinkConstants.DEFAULT_MTU_SIGNALING
+     ) {
+-        self.destination = destination
+-        self.ephemeralEncryptionPrivateKey = Curve25519.KeyAgreement.PrivateKey()
+-        self.ephemeralSigningPrivateKey = Curve25519.Signing.PrivateKey()
+-        self.signaling = signaling
++        self.init(destination: destination,
++                  ephemeralEncryptionPrivateKey: Curve25519.KeyAgreement.PrivateKey(),
++                  ephemeralSigningPrivateKey: Curve25519.Signing.PrivateKey(),
++                  signaling: signaling)
+     }
+ 
+     /// Create a link request with known keys (for testing).
+@@ -137,22 +143,14 @@ public struct LinkRequest: Sendable {
+         self.ephemeralEncryptionPrivateKey = ephemeralEncryptionPrivateKey
+         self.ephemeralSigningPrivateKey = ephemeralSigningPrivateKey
+         self.signaling = signaling
++        ephemeralEncryptionPublicKey = ephemeralEncryptionPrivateKey.publicKey
++        ephemeralSigningPublicKey = ephemeralSigningPrivateKey.publicKey
++        requestData = ephemeralEncryptionPublicKey.rawRepresentation + ephemeralSigningPublicKey.rawRepresentation + signaling
++        linkId = Self.linkId(for: destination, requestData: requestData)
+     }
+ 
+     // MARK: - Packet Construction
+ 
+-    /// Construct LINKREQUEST packet data (67 bytes).
+-    ///
+-    /// Format: `enc_pubkey(32) || sig_pubkey(32) || signaling(3)`
+-    public var requestData: Data {
+-        var data = Data()
+-        data.reserveCapacity(67)
+-        data.append(ephemeralEncryptionPublicKey.rawRepresentation)  // 32 bytes
+-        data.append(ephemeralSigningPublicKey.rawRepresentation)      // 32 bytes
+-        data.append(signaling)                                         // 3 bytes
+-        return data
+-    }
+-
+     /// Construct complete Packet for sending.
+     ///
+     /// Creates a LINKREQUEST packet with appropriate header fields:
+@@ -165,7 +163,9 @@ public struct LinkRequest: Sendable {
+     /// layer would need to wrap this in a HEADER_2 packet.
+     ///
+     /// - Returns: Packet ready for transmission
+-    public func packet() -> Packet {
++    public func packet() -> Packet { Self.packet(to: destination, requestData: requestData) }
++
++    private static func packet(to destination: Destination, requestData: Data) -> Packet {
+         let header = PacketHeader(
+             headerType: .header1,       // Single-hop direct (no transport address needed)
+             hasContext: false,
 diff --git a/Sources/ReticulumSwift/Link/LinkState.swift b/Sources/ReticulumSwift/Link/LinkState.swift
 index bfab58c9..8143e8ca 100644
 --- a/Sources/ReticulumSwift/Link/LinkState.swift
@@ -13408,7 +13723,7 @@ index 00000000..e5fb07e0
 +    }
 +}
 diff --git a/Sources/ReticulumSwift/Resource/Resource.swift b/Sources/ReticulumSwift/Resource/Resource.swift
-index efc586e8..5cbcb8cf 100644
+index efc586e8..3740d381 100644
 --- a/Sources/ReticulumSwift/Resource/Resource.swift
 +++ b/Sources/ReticulumSwift/Resource/Resource.swift
 @@ -62,6 +62,25 @@ public actor Resource {
@@ -13498,7 +13813,7 @@ index efc586e8..5cbcb8cf 100644
      // MARK: - State
  
      /// Current resource state
-@@ -126,15 +178,118 @@ public actor Resource {
+@@ -126,15 +178,122 @@ public actor Resource {
      /// Window manager for flow control
      private let windowManager: ResourceWindow = ResourceWindow()
  
@@ -13571,6 +13886,10 @@ index efc586e8..5cbcb8cf 100644
 +    /// nor refused. It can't take the transfer now, or it isn't hearing us.
 +    public private(set) var offerWentUnanswered = false
 +
++    /// The link closed while this was still waiting for its turn on it, so the
++    /// receiver was never asked. See `Link.sendResource`.
++    public private(set) var neverOffered = false
++
 +    /// And a smaller one again for the proof; Python sets it to 3 outright
 +    /// (Resource.py:1083).
 +    private var proofRetriesLeft: Int = ResourceConstants.PROOF_RETRY_LIMIT
@@ -13617,7 +13936,7 @@ index efc586e8..5cbcb8cf 100644
      /// Current hashmap segment (1-based, incremented as HMU requests arrive)
      public private(set) var currentHashmapSegment: Int = 1
  
-@@ -147,27 +302,166 @@ public actor Resource {
+@@ -147,27 +306,166 @@ public actor Resource {
  
      // MARK: - Initialization (Outbound)
  
@@ -13789,7 +14108,7 @@ index efc586e8..5cbcb8cf 100644
      }
  
      // MARK: - Initialization (Inbound)
-@@ -181,13 +475,22 @@ public actor Resource {
+@@ -181,13 +479,22 @@ public actor Resource {
          self.hash = advertisement.hash
          self.randomHash = advertisement.randomHash
          self.transferSize = advertisement.transferSize
@@ -13812,7 +14131,7 @@ index efc586e8..5cbcb8cf 100644
  
          // Initialize parts array with nil placeholders
          self.parts = Array(repeating: nil, count: advertisement.numParts)
-@@ -242,6 +545,11 @@ public actor Resource {
+@@ -242,6 +549,11 @@ public actor Resource {
          }
  
          state = newState
@@ -13824,7 +14143,7 @@ index efc586e8..5cbcb8cf 100644
          stateContinuation?.yield(newState)
      }
  
-@@ -270,6 +578,77 @@ public actor Resource {
+@@ -270,6 +582,77 @@ public actor Resource {
          self.sendCallback = callback
      }
  
@@ -13902,7 +14221,7 @@ index efc586e8..5cbcb8cf 100644
      /// Set the callback for link-decrypting assembled resource data.
      ///
      /// Called by the receiver to decrypt the assembled encrypted parts
-@@ -305,6 +684,29 @@ public actor Resource {
+@@ -305,6 +688,29 @@ public actor Resource {
              )
          }
  
@@ -13932,7 +14251,7 @@ index efc586e8..5cbcb8cf 100644
          guard let send = sendCallback else {
              throw ResourceError.transferFailed(reason: "No send callback set")
          }
-@@ -322,9 +724,6 @@ public actor Resource {
+@@ -322,9 +728,6 @@ public actor Resource {
  
          // Send via link (encrypts and sends)
          try await send(packet)
@@ -13942,7 +14261,7 @@ index efc586e8..5cbcb8cf 100644
      }
  
      /// Send a resource part over the link.
-@@ -341,9 +740,15 @@ public actor Resource {
+@@ -341,9 +744,15 @@ public actor Resource {
      /// - Parameter index: Part index (0-based)
      /// - Throws: ResourceError if state is invalid or send fails
      public func sendPart(at index: Int) async throws {
@@ -13960,7 +14279,7 @@ index efc586e8..5cbcb8cf 100644
                  actual: "\(state)"
              )
          }
-@@ -365,6 +770,23 @@ public actor Resource {
+@@ -365,6 +774,23 @@ public actor Resource {
  
          // Send via link (encrypts and sends)
          try await send(packet)
@@ -13984,7 +14303,7 @@ index efc586e8..5cbcb8cf 100644
      }
  
      /// Send hashmap update for additional segments.
-@@ -493,6 +915,12 @@ public actor Resource {
+@@ -493,6 +919,12 @@ public actor Resource {
      ///   - segmentData: Additional hashmap segment data (4-byte hashes)
      ///   - wireSegment: 0-based wire segment number from HMU packet
      public func appendHashmapSegment(_ segmentData: Data, wireSegment: Int) async {
@@ -13997,7 +14316,7 @@ index efc586e8..5cbcb8cf 100644
          let maxLength = ResourceHashmap.hashmapMaxLength(linkMDU: LinkConstants.LINK_MDU)
          let currentCoverage = (hashmap?.count ?? 0) / ResourceConstants.MAPHASH_LEN
          let segmentStartPart = wireSegment * maxLength
-@@ -598,11 +1026,40 @@ public actor Resource {
+@@ -598,11 +1030,40 @@ public actor Resource {
          }
          self.randomHash = randomBytes
  
@@ -14041,7 +14360,7 @@ index efc586e8..5cbcb8cf 100644
  
          // Step 7: Generate hashmap from ENCRYPTED data parts + random_hash
          // Python: get_map_hash(encrypted_segment) = SHA256(encrypted_segment + random_hash)[:4]
-@@ -636,8 +1093,8 @@ public actor Resource {
+@@ -636,8 +1097,8 @@ public actor Resource {
              throw ResourceError.partMissing(index: index)
          }
  
@@ -14052,7 +14371,7 @@ index efc586e8..5cbcb8cf 100644
          return data[startOffset..<endOffset]
      }
  
-@@ -658,10 +1115,14 @@ public actor Resource {
+@@ -658,10 +1119,14 @@ public actor Resource {
              )
          }
  
@@ -14071,7 +14390,7 @@ index efc586e8..5cbcb8cf 100644
          let maxLength = ResourceHashmap.hashmapMaxLength(linkMDU: linkMDU)
          let hashmapSegments = ResourceHashmap.segmentCount(
              totalParts: numParts,
-@@ -670,29 +1131,37 @@ public actor Resource {
+@@ -670,29 +1135,37 @@ public actor Resource {
          // Cache for HMU tracking (number of hashmap chunks, not resource segments)
          self.totalHashmapSegments = hashmapSegments
  
@@ -14117,7 +14436,7 @@ index efc586e8..5cbcb8cf 100644
              requestId: requestId,
              flags: flags,
              linkMDU: linkMDU
-@@ -753,9 +1222,13 @@ public actor Resource {
+@@ -753,9 +1226,13 @@ public actor Resource {
              throw ResourceError.transferFailed(reason: "No send callback set")
          }
  
@@ -14132,7 +14451,7 @@ index efc586e8..5cbcb8cf 100644
  
          try await send(packet)
  
-@@ -774,7 +1247,9 @@ public actor Resource {
+@@ -774,7 +1251,9 @@ public actor Resource {
      /// - Part hashes: sequence of 4-byte truncated hashes from hashmap
      ///
      /// - Throws: ResourceError if state is invalid or send fails
@@ -14143,7 +14462,7 @@ index efc586e8..5cbcb8cf 100644
          guard state == .transferring else {
              throw ResourceError.invalidState(
                  expected: "transferring",
-@@ -782,8 +1257,15 @@ public actor Resource {
+@@ -782,8 +1261,15 @@ public actor Resource {
              )
          }
  
@@ -14161,7 +14480,7 @@ index efc586e8..5cbcb8cf 100644
  
          guard let send = sendCallback else {
              throw ResourceError.transferFailed(reason: "No send callback set")
-@@ -793,26 +1275,34 @@ public actor Resource {
+@@ -793,26 +1279,34 @@ public actor Resource {
              throw ResourceError.transferFailed(reason: "No resource hash available for request")
          }
  
@@ -14212,7 +14531,7 @@ index efc586e8..5cbcb8cf 100644
          }
  
          // Build request data:
-@@ -822,52 +1312,87 @@ public actor Resource {
+@@ -822,52 +1316,87 @@ public actor Resource {
          //   If normal: flag(0x00) + resource_hash(32) + part_hashes
          var requestData = Data()
  
@@ -14331,7 +14650,7 @@ index efc586e8..5cbcb8cf 100644
      /// Handle received part packet.
      ///
      /// Parses the part index and data from a received DATA packet, validates
-@@ -899,37 +1424,62 @@ public actor Resource {
+@@ -899,37 +1428,62 @@ public actor Resource {
          let partData = Data(data)
          let contentHash = ResourceHashmap.partHash(partData, randomHash: rHash)
  
@@ -14413,7 +14732,7 @@ index efc586e8..5cbcb8cf 100644
              try await requestNextParts()
          }
  
-@@ -955,6 +1505,25 @@ public actor Resource {
+@@ -955,6 +1509,25 @@ public actor Resource {
      ///
      /// - Throws: ResourceError if state is invalid or send fails
      public func sendProof() async throws {
@@ -14439,7 +14758,7 @@ index efc586e8..5cbcb8cf 100644
          guard state == .complete else {
              throw ResourceError.invalidState(
                  expected: "complete",
-@@ -962,10 +1531,6 @@ public actor Resource {
+@@ -962,10 +1535,6 @@ public actor Resource {
              )
          }
  
@@ -14450,7 +14769,7 @@ index efc586e8..5cbcb8cf 100644
          guard let resourceHash = hash else {
              throw ResourceError.transferFailed(reason: "No resource hash available")
          }
-@@ -986,9 +1551,7 @@ public actor Resource {
+@@ -986,9 +1555,7 @@ public actor Resource {
          packet.append(ResourcePacketContext.resourceProof)
          packet.append(resourceHash)
          packet.append(proof)
@@ -14461,7 +14780,7 @@ index efc586e8..5cbcb8cf 100644
      }
  
      // MARK: - Part Reception (Inbound)
-@@ -1021,24 +1584,72 @@ public actor Resource {
+@@ -1021,24 +1588,72 @@ public actor Resource {
              }
          }
  
@@ -14544,7 +14863,7 @@ index efc586e8..5cbcb8cf 100644
      }
  
      /// Calculate current transfer rate in bytes per second.
-@@ -1082,6 +1693,377 @@ public actor Resource {
+@@ -1082,6 +1697,384 @@ public actor Resource {
          return windowManager.getRequestRange(parts: partsReceived)
      }
  
@@ -14899,8 +15218,15 @@ index efc586e8..5cbcb8cf 100644
 +    /// There is no longer a link to send one on, and Python's `link_closed`
 +    /// path reaches `cancel()` with `link.status != ACTIVE`, which skips the
 +    /// send for the same reason (Resource.py:1104/1111).
-+    public func concludeLinkClosed() {
++    ///
++    /// - Parameter behindSilence: The transfer ahead of this one on the link
++    ///   met silence, and this one would have.
++    public func concludeLinkClosed(behindSilence: Bool = false) {
 +        guard !state.isTerminal else { return }
++        if state == .queued {
++            neverOffered = true
++            if behindSilence { offerWentUnanswered = true }
++        }
 +        try? transitionState(to: .failed)
 +    }
 +
@@ -14922,7 +15248,7 @@ index efc586e8..5cbcb8cf 100644
      // MARK: - Window Accessors
  
      /// Current window size.
-@@ -1118,10 +2100,10 @@ public actor Resource {
+@@ -1118,10 +2111,10 @@ public actor Resource {
              throw ResourceError.partMissing(index: index)
          }
  
@@ -14935,7 +15261,7 @@ index efc586e8..5cbcb8cf 100644
              throw ResourceError.partMissing(index: index)
          }
  
-@@ -1134,15 +2116,13 @@ public actor Resource {
+@@ -1134,15 +2127,13 @@ public actor Resource {
              guard state == .assembling || state == .awaitingProof || state == .complete else {
                  return false
              }
@@ -14953,7 +15279,7 @@ index efc586e8..5cbcb8cf 100644
      }
  
      /// Assemble received parts into original data.
-@@ -1175,6 +2155,7 @@ public actor Resource {
+@@ -1175,6 +2166,7 @@ public actor Resource {
  
          // Step 1: Concatenate all parts
          var assembled = Data()
@@ -14961,7 +15287,7 @@ index efc586e8..5cbcb8cf 100644
          for part in parts {
              guard let partData = part else {
                  throw ResourceError.transferFailed(reason: "Part is nil despite isComplete check")
-@@ -1208,16 +2189,54 @@ public actor Resource {
+@@ -1208,16 +2200,54 @@ public actor Resource {
          }
          let dataWithoutRandomHash = decrypted.dropFirst(ResourceConstants.RANDOM_HASH_SIZE)
  
@@ -15398,7 +15724,7 @@ index 30e4625f..847b2dd0 100644
              return "Resource error: resource has already completed"
          case .transferFailed(let reason):
 diff --git a/Sources/ReticulumSwift/Resource/ResourceFlags.swift b/Sources/ReticulumSwift/Resource/ResourceFlags.swift
-index 7c931c92..d6b18f47 100644
+index 7c931c92..e47beaf4 100644
 --- a/Sources/ReticulumSwift/Resource/ResourceFlags.swift
 +++ b/Sources/ReticulumSwift/Resource/ResourceFlags.swift
 @@ -53,6 +53,10 @@ public struct ResourceFlags: OptionSet, Sendable {
@@ -15407,7 +15733,7 @@ index 7c931c92..d6b18f47 100644
      public static let hasMetadata = ResourceFlags(rawValue: 1 << 5)
 +
 +    /// Bit 6: Application-defined flag, carried through segments (RNS 1.6 `app_flag`).
-+    /// Nothing in Skywave sets or reads it; named so the bit is not mistaken for unused.
++    /// Nothing in Hail sets or reads it; named so the bit is not mistaken for unused.
 +    public static let appFlag     = ResourceFlags(rawValue: 1 << 6)
  }
  
@@ -16165,7 +16491,7 @@ index d724bbad..3e93c0ac 100644
              return true
          default:
 diff --git a/Sources/ReticulumSwift/Routing/PathTable.swift b/Sources/ReticulumSwift/Routing/PathTable.swift
-index d0f8e17c..ce359e11 100644
+index d0f8e17c..193d91ad 100644
 --- a/Sources/ReticulumSwift/Routing/PathTable.swift
 +++ b/Sources/ReticulumSwift/Routing/PathTable.swift
 @@ -69,6 +69,40 @@ public actor PathTable {
@@ -16520,16 +16846,74 @@ index d0f8e17c..ce359e11 100644
          logger.info("Migration complete, \(oldRows.count) rows migrated")
      }
  
-@@ -438,7 +596,7 @@ public actor PathTable {
+@@ -438,47 +596,105 @@ public actor PathTable {
  
      /// Encode random blobs array as JSON string for storage.
      private static func encodeRandomBlobs(_ blobs: [Data]) -> String {
 -        let hexArray = blobs.map { $0.map { String(format: "%02x", $0) }.joined() }
-+        let hexArray = blobs.map(\.hexString)
-         guard let jsonData = try? JSONSerialization.data(withJSONObject: hexArray),
-               let jsonString = String(data: jsonData, encoding: .utf8) else {
-             return "[]"
-@@ -467,18 +625,61 @@ public actor PathTable {
+-        guard let jsonData = try? JSONSerialization.data(withJSONObject: hexArray),
+-              let jsonString = String(data: jsonData, encoding: .utf8) else {
+-            return "[]"
+-        }
+-        return jsonString
+-    }
+-
+-    /// Decode random blobs array from JSON string.
+-    private static func decodeRandomBlobs(_ json: String) -> [Data] {
+-        guard let jsonData = json.data(using: .utf8),
+-              let array = try? JSONSerialization.jsonObject(with: jsonData) as? [String] else {
+-            return []
+-        }
+-        return array.compactMap { hex in
+-            var data = Data()
+-            var index = hex.startIndex
+-            while index < hex.endIndex {
+-                let nextIndex = hex.index(index, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
+-                if let byte = UInt8(hex[index..<nextIndex], radix: 16) {
+-                    data.append(byte)
++        "[" + blobs.map { "\"\($0.hexString)\"" }.joined(separator: ",") + "]"
++    }
++
++    /// Decode random blobs array from the JSON text `encodeRandomBlobs` writes.
++    ///
++    /// Read byte by byte, not by `JSONSerialization`: that makes an object for
++    /// each of up to 64 blobs, and Apple's keeps them all until the whole table
++    /// is loaded. A phone on the public network has over 20,000 rows.
++    static func decodeRandomBlobs(_ json: UnsafeBufferPointer<UInt8>) -> [Data] {
++        var blobs: [Data] = []
++        var bytes: [UInt8] = []
++        var high: UInt8?
++        var isInString = false
++        for character in json {
++            let digit: UInt8
++            switch character {
++            case UInt8(ascii: "\""):
++                if isInString {
++                    guard high == nil else { return [] }
++                    if !bytes.isEmpty { blobs.append(Data(bytes)) }
++                    bytes.removeAll(keepingCapacity: true)
+                 }
+-                index = nextIndex
++                isInString.toggle()
++                continue
++            case UInt8(ascii: "0")...UInt8(ascii: "9"): digit = character - UInt8(ascii: "0")
++            case UInt8(ascii: "a")...UInt8(ascii: "f"): digit = character - UInt8(ascii: "a") + 10
++            case UInt8(ascii: "A")...UInt8(ascii: "F"): digit = character - UInt8(ascii: "A") + 10
++            default:
++                // The brackets, commas and spaces around the strings.
++                guard !isInString else { return [] }
++                continue
++            }
++            guard isInString else { return [] }
++            if let first = high {
++                bytes.append(first << 4 | digit)
++                high = nil
++            } else {
++                high = digit
+             }
+-            return data.isEmpty ? nil : data
+         }
++        return isInString ? [] : blobs
      }
  
      /// Load all paths from database into memory cache.
@@ -16594,7 +16978,19 @@ index d0f8e17c..ce359e11 100644
          while sqlite3_step(stmt) == SQLITE_ROW {
              guard let destHashPtr = sqlite3_column_blob(stmt, 0) else { continue }
              let destHashLen = sqlite3_column_bytes(stmt, 0)
-@@ -540,96 +741,155 @@ public actor PathTable {
+@@ -497,8 +713,9 @@ public actor PathTable {
+ 
+             // random_blobs is JSON text
+             guard let blobsTextPtr = sqlite3_column_text(stmt, 6) else { continue }
+-            let blobsJson = String(cString: blobsTextPtr)
+-            let randomBlobs = Self.decodeRandomBlobs(blobsJson)
++            let randomBlobs = Self.decodeRandomBlobs(UnsafeBufferPointer(
++                start: blobsTextPtr, count: Int(sqlite3_column_bytes(stmt, 6))
++            ))
+ 
+             var ratchet: Data? = nil
+             if let ratchetPtr = sqlite3_column_blob(stmt, 7) {
+@@ -540,96 +757,155 @@ public actor PathTable {
                  announceData: announceData
              )
  
@@ -16621,7 +17017,7 @@ index d0f8e17c..ce359e11 100644
 -    /// Save a path entry to the database.
 -    private func saveToDatabase(_ entry: PathEntry) {
 -        guard let db = db else { return }
- 
+-
 -        let upsertSQL = """
 -            INSERT OR REPLACE INTO paths (destination_hash, public_keys, interface_id, hop_count, timestamp, expires, random_blobs, ratchet, app_data, next_hop, announce_data)
 -            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -16631,11 +17027,7 @@ index d0f8e17c..ce359e11 100644
 -        guard sqlite3_prepare_v2(db, upsertSQL, -1, &stmt, nil) == SQLITE_OK else {
 -            logger.error("Failed to prepare insert statement")
 -            return
-+        // `cleanup()` only sees entries held in memory, and these never were,
-+        // so without this their rows would stay in the file for good.
-+        for key in expired {
-+            needsSaving(key)
-         }
+-        }
 -        defer { sqlite3_finalize(stmt) }
  
 -        _ = entry.destinationHash.withUnsafeBytes { ptr in
@@ -16643,12 +17035,16 @@ index d0f8e17c..ce359e11 100644
 -        }
 -        _ = entry.publicKeys.withUnsafeBytes { ptr in
 -            sqlite3_bind_blob(stmt, 2, ptr.baseAddress, Int32(entry.publicKeys.count), nil)
--        }
++        // `cleanup()` only sees entries held in memory, and these never were,
++        // so without this their rows would stay in the file for good.
++        for key in expired {
++            needsSaving(key)
+         }
 -        sqlite3_bind_text(stmt, 3, entry.interfaceId, -1, SQLITE_TRANSIENT)
 -        sqlite3_bind_int(stmt, 4, Int32(entry.hopCount))
 -        sqlite3_bind_double(stmt, 5, entry.timestamp.timeIntervalSince1970)
 -        sqlite3_bind_double(stmt, 6, entry.expires.timeIntervalSince1970)
--
+ 
 -        // random_blobs as JSON text
 -        let blobsJson = Self.encodeRandomBlobs(entry.randomBlobs)
 -        sqlite3_bind_text(stmt, 7, blobsJson, -1, SQLITE_TRANSIENT)
@@ -16819,7 +17215,7 @@ index d0f8e17c..ce359e11 100644
      }
  
      /// Record a path from announce parameters.
-@@ -698,6 +958,18 @@ public actor PathTable {
+@@ -698,6 +974,18 @@ public actor PathTable {
          return entry
      }
  
@@ -16838,7 +17234,7 @@ index d0f8e17c..ce359e11 100644
      /// Look up a path, throwing on not found or expired.
      ///
      /// - Parameter destinationHash: 16-byte destination hash
-@@ -742,7 +1014,15 @@ public actor PathTable {
+@@ -742,7 +1030,15 @@ public actor PathTable {
              announceData: entry.announceData
          )
          paths[destinationHash] = touched
@@ -16855,7 +17251,7 @@ index d0f8e17c..ce359e11 100644
      }
  
      /// M6: Force-expire a path to trigger rediscovery.
-@@ -768,7 +1048,15 @@ public actor PathTable {
+@@ -768,7 +1064,15 @@ public actor PathTable {
              announceData: entry.announceData
          )
          paths[destinationHash] = expired
@@ -16872,7 +17268,7 @@ index d0f8e17c..ce359e11 100644
      }
  
      // MARK: - Removal
-@@ -778,7 +1066,8 @@ public actor PathTable {
+@@ -778,7 +1082,8 @@ public actor PathTable {
      /// - Parameter destinationHash: 16-byte destination hash
      public func remove(destinationHash: Data) {
          paths.removeValue(forKey: destinationHash)
@@ -16882,7 +17278,7 @@ index d0f8e17c..ce359e11 100644
      }
  
      /// Atomically remove a path only if it currently references the given
-@@ -797,19 +1086,22 @@ public actor PathTable {
+@@ -797,19 +1102,22 @@ public actor PathTable {
              return false
          }
          paths.removeValue(forKey: destinationHash)
@@ -16906,7 +17302,7 @@ index d0f8e17c..ce359e11 100644
          sqlite3_exec(db, "DELETE FROM paths", nil, nil, nil)
      }
  
-@@ -819,17 +1111,23 @@ public actor PathTable {
+@@ -819,17 +1127,23 @@ public actor PathTable {
      ///
      /// - Parameter activeInterfaceIds: Optional set of currently-active interface IDs.
      ///   If provided, paths referencing interfaces not in this set are also removed (H4).
@@ -16933,7 +17329,7 @@ index d0f8e17c..ce359e11 100644
          }
  
          // H4: Remove paths for dead interfaces
-@@ -840,7 +1138,8 @@ public actor PathTable {
+@@ -840,7 +1154,8 @@ public actor PathTable {
              for key in deadKeys {
                  paths.removeValue(forKey: key)
                  pathStates.removeValue(forKey: key)
@@ -17062,7 +17458,7 @@ index 00000000..877d58c3
 +    }
 +}
 diff --git a/Sources/ReticulumSwift/Transport/BLEConstants.swift b/Sources/ReticulumSwift/Transport/BLEConstants.swift
-index 19936888..f5dcc4b9 100644
+index 19936888..e3c82c08 100644
 --- a/Sources/ReticulumSwift/Transport/BLEConstants.swift
 +++ b/Sources/ReticulumSwift/Transport/BLEConstants.swift
 @@ -14,6 +14,10 @@
@@ -17210,7 +17606,7 @@ index 19936888..f5dcc4b9 100644
 +            // Bluetooth.h:274-282 is `bt_security_request_callback` returning
 +            // false whenever `bt_allow_pairing` is clear; Bluetooth.h:44 is the
 +            // 35 000 ms timeout. So an earlier draft of this sentence that
-+            // ended "then pair it again from Skywave" sent people to a pairing
++            // ended "then pair it again from Hail" sent people to a pairing
 +            // attempt the radio was always going to reject, and left them
 +            // concluding the app was broken. Do not shorten it back.
 +            //
@@ -17335,7 +17731,7 @@ index 19936888..f5dcc4b9 100644
 +    }
 +}
 diff --git a/Sources/ReticulumSwift/Transport/BLETransport.swift b/Sources/ReticulumSwift/Transport/BLETransport.swift
-index 99cc76c6..a3a860d3 100644
+index 99cc76c6..4cc2dbca 100644
 --- a/Sources/ReticulumSwift/Transport/BLETransport.swift
 +++ b/Sources/ReticulumSwift/Transport/BLETransport.swift
 @@ -53,6 +53,19 @@ public final class BLETransport: Transport {
@@ -17505,7 +17901,7 @@ index 99cc76c6..a3a860d3 100644
                  delegate: self.delegateWrapper,
                  queue: self.bleQueue,
 -                options: [CBCentralManagerOptionRestoreIdentifierKey: BLEConstants.RESTORE_IDENTIFIER_KEY]
-+                options: [CBCentralManagerOptionRestoreIdentifierKey: restoreIdentifier]
++                options: BluetoothRestoration.options(identifier: restoreIdentifier)
              )
          }
      }
@@ -18125,7 +18521,7 @@ index 99cc76c6..a3a860d3 100644
 +            logger.error("[PROBE] \(name, privacy: .public) has a stale iOS bond — needs re-pairing, not retrying")
 +            // Into the field log too. The line above it already records the
 +            // failure, but in CoreBluetooth's words — "Peer removed pairing
-+            // information" — which says nothing about whether Skywave will try
++            // information" — which says nothing about whether Hail will try
 +            // again, and build 19's exported log ends there and never mentions
 +            // the radio again. This is the line that says the retries have
 +            // stopped and why, on the only log a tester can actually read.
@@ -18471,9 +18867,53 @@ index 99cc76c6..a3a860d3 100644
      func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
          if let error = error {
              transport?.logger.error("Notification state update error: \(error.localizedDescription, privacy: .public)")
+diff --git a/Sources/ReticulumSwift/Transport/BluetoothRestoration.swift b/Sources/ReticulumSwift/Transport/BluetoothRestoration.swift
+new file mode 100644
+index 00000000..a283dbc3
+--- /dev/null
++++ b/Sources/ReticulumSwift/Transport/BluetoothRestoration.swift
+@@ -0,0 +1,38 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++//
++// Copyright (c) 2026 Horsfall Labs LLC
++
++import Foundation
++#if canImport(CoreBluetooth)
++import CoreBluetooth
++#endif
++
++/// Whether this app may ask for its Bluetooth connections back after the system
++/// ended it.
++///
++/// CoreBluetooth raises an exception, which ends the app, when a central is
++/// made with a restore identifier and the app's Info.plist doesn't list
++/// `bluetooth-central` under `UIBackgroundModes`. The iPhone app lists it. An
++/// app that doesn't is never woken for Bluetooth, so the identifier would do
++/// nothing for it anyway.
++public enum BluetoothRestoration {
++    static func isAllowed(backgroundModes: [String]?) -> Bool {
++        #if os(macOS)
++        // A Mac app has no background modes, and CoreBluetooth asks for none.
++        return true
++        #else
++        return backgroundModes?.contains("bluetooth-central") == true
++        #endif
++    }
++
++    #if canImport(CoreBluetooth)
++    /// The options for a central that goes by `identifier`, for the app that is
++    /// running.
++    public static func options(identifier: String) -> [String: Any]? {
++        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String]
++        return isAllowed(backgroundModes: modes) ? [CBCentralManagerOptionRestoreIdentifierKey: identifier] : nil
++    }
++    #endif
++}
 diff --git a/Sources/ReticulumSwift/Transport/DriverSerialTransport.swift b/Sources/ReticulumSwift/Transport/DriverSerialTransport.swift
 new file mode 100644
-index 00000000..2d99d4b2
+index 00000000..411d5c9c
 --- /dev/null
 +++ b/Sources/ReticulumSwift/Transport/DriverSerialTransport.swift
 @@ -0,0 +1,198 @@
@@ -18486,7 +18926,7 @@ index 00000000..2d99d4b2
 +//  ReticulumSwift
 +//
 +//  An RNode on a USB cable, on a system that has no serial ports: the bytes
-+//  go through Skywave's own DriverKit driver instead of a device node.
++//  go through Hail's own DriverKit driver instead of a device node.
 +//
 +
 +// Not `#if canImport(IOKit)`: the iOS SDK has IOKit's headers but no module
@@ -18502,7 +18942,7 @@ index 00000000..2d99d4b2
 +///
 +/// iPadOS hands out no `/dev/cu.*` nodes, so `SerialTransport` cannot reach a
 +/// radio there. An M-series iPad can instead load a DriverKit driver shipped
-+/// inside the app (sources in `SkywaveSerialDriver/` at the repository root).
++/// inside the app (sources in `HailSerialDriver/` at the repository root).
 +/// That driver claims the radio's USB serial interface and offers a byte pipe;
 +/// this is the app's end of the pipe.
 +///
@@ -19315,7 +19755,7 @@ index acce6929..b4708a88 100644
      }
  
 diff --git a/Sources/ReticulumSwift/Transport/ReticulumTransport.swift b/Sources/ReticulumSwift/Transport/ReticulumTransport.swift
-index bbbb4bda..d074ce93 100644
+index bbbb4bda..f70f7dde 100644
 --- a/Sources/ReticulumSwift/Transport/ReticulumTransport.swift
 +++ b/Sources/ReticulumSwift/Transport/ReticulumTransport.swift
 @@ -20,6 +20,7 @@
@@ -19733,7 +20173,7 @@ index bbbb4bda..d074ce93 100644
  
      /// Called when a peer-spawning interface (AutoInterface / BLEInterface /
      /// MPCInterface) accepts a new peer. Distinct from `onInterfaceConnected`:
-@@ -285,6 +565,8 @@ public actor ReticulumTransport {
+@@ -285,8 +565,18 @@ public actor ReticulumTransport {
      /// necessarily reaches `.connected`. App-side this is the right hook for
      /// "fire an announce when a new peer joins" so the new peer learns us
      /// even if their TCP/UDP child handshake races our state-change observer.
@@ -19741,8 +20181,18 @@ index bbbb4bda..d074ce93 100644
 +    /// stayed up: its app restarted, and it has to learn us once more.
      private var onInterfacePeerSpawned: (@Sendable (String) async -> Void)?
  
++    /// Called after an interface is gone, a peer's own or a whole connection.
++    private var onInterfaceRemoved: (@Sendable (String) async -> Void)?
++
++    /// See `onInterfaceRemoved`.
++    public func setOnInterfaceRemoved(_ callback: (@Sendable (String) async -> Void)?) {
++        self.onInterfaceRemoved = callback
++    }
++
      /// Called when any registered interface (or peer-child interface)
-@@ -321,6 +603,43 @@ public actor ReticulumTransport {
+     /// transitions to `.connected`. This includes TCP reconnects, RNode
+     /// reconnects, and the `.connected` transition of peer-children spawned
+@@ -321,6 +611,43 @@ public actor ReticulumTransport {
      /// Diagnostic callback for packet receive events (set by app layer).
      public var onDiagnostic: (@Sendable (String) -> Void)?
  
@@ -19786,7 +20236,7 @@ index bbbb4bda..d074ce93 100644
      /// Set the diagnostic callback (actor-isolated setter for cross-actor access).
      public func setOnDiagnostic(_ callback: @escaping @Sendable (String) -> Void) {
          self.onDiagnostic = callback
-@@ -357,6 +676,8 @@ public actor ReticulumTransport {
+@@ -357,6 +684,8 @@ public actor ReticulumTransport {
  
          // Store the interface
          interfaces[id] = interface
@@ -19795,7 +20245,7 @@ index bbbb4bda..d074ce93 100644
  
          // E8: Cache IFAC Ed25519 signing seed if interface has IFAC configured
          // Python: ifac_identity = Identity.from_bytes(ifac_key) → signing key = bytes[32:64]
-@@ -367,7 +688,7 @@ public actor ReticulumTransport {
+@@ -367,7 +696,7 @@ public actor ReticulumTransport {
          }
  
          // Create and store delegate wrapper to forward events to this actor
@@ -19804,7 +20254,7 @@ index bbbb4bda..d074ce93 100644
          delegateWrappers[id] = wrapper
  
          // Set wrapper as delegate
-@@ -385,15 +706,39 @@ public actor ReticulumTransport {
+@@ -385,15 +714,40 @@ public actor ReticulumTransport {
      ///
      /// - Parameter id: Interface ID to remove
      public func removeInterface(id: String) async {
@@ -19842,10 +20292,11 @@ index bbbb4bda..d074ce93 100644
 +        announceAllowedAt.removeValue(forKey: id)
 +        announceAllowances.removeValue(forKey: id)
 +        nonTransmittingInterfaces.remove(id)
++        await onInterfaceRemoved?(id)
      }
  
      /// Add an AutoInterface with peer lifecycle management.
-@@ -411,6 +756,12 @@ public actor ReticulumTransport {
+@@ -411,6 +765,12 @@ public actor ReticulumTransport {
  
          // Register parent for state tracking
          interfaces[parentId] = autoInterface
@@ -19858,7 +20309,7 @@ index bbbb4bda..d074ce93 100644
          let wrapper = TransportDelegateWrapper(transport: self)
          delegateWrappers[parentId] = wrapper
          await autoInterface.setDelegate(wrapper)
-@@ -452,6 +803,11 @@ public actor ReticulumTransport {
+@@ -452,6 +812,11 @@ public actor ReticulumTransport {
  
          // Register parent for state tracking
          interfaces[parentId] = bleInterface
@@ -19870,7 +20321,7 @@ index bbbb4bda..d074ce93 100644
          let wrapper = TransportDelegateWrapper(transport: self)
          delegateWrappers[parentId] = wrapper
          await bleInterface.setDelegate(wrapper)
-@@ -470,6 +826,12 @@ public actor ReticulumTransport {
+@@ -470,6 +835,12 @@ public actor ReticulumTransport {
                  Task {
                      await self.removeInterface(id: peerId)
                  }
@@ -19883,7 +20334,7 @@ index bbbb4bda..d074ce93 100644
              }
          )
  
-@@ -488,8 +850,19 @@ public actor ReticulumTransport {
+@@ -488,8 +859,19 @@ public actor ReticulumTransport {
          let parentId = mpcInterface.id
          logger.info("Adding MPCInterface: \(parentId, privacy: .public)")
  
@@ -19903,7 +20354,7 @@ index bbbb4bda..d074ce93 100644
          let wrapper = TransportDelegateWrapper(transport: self)
          delegateWrappers[parentId] = wrapper
          await mpcInterface.setDelegate(wrapper)
-@@ -500,13 +873,19 @@ public actor ReticulumTransport {
+@@ -500,13 +882,19 @@ public actor ReticulumTransport {
                  guard let self = self else { return }
                  Task {
                      try? await self.addInterface(peer)
@@ -19925,7 +20376,7 @@ index bbbb4bda..d074ce93 100644
                  }
              }
          )
-@@ -530,6 +909,16 @@ public actor ReticulumTransport {
+@@ -530,6 +918,16 @@ public actor ReticulumTransport {
          interfaces.count
      }
  
@@ -19942,7 +20393,7 @@ index bbbb4bda..d074ce93 100644
      /// All interface IDs.
      public var interfaceIds: [String] {
          Array(interfaces.keys)
-@@ -605,6 +994,8 @@ public actor ReticulumTransport {
+@@ -605,6 +1003,8 @@ public actor ReticulumTransport {
              let errorDesc: String?
              if let tcp = iface as? TCPInterface {
                  errorDesc = await tcp.lastErrorDescription
@@ -19951,7 +20402,7 @@ index bbbb4bda..d074ce93 100644
              } else {
                  errorDesc = nil
              }
-@@ -671,6 +1062,27 @@ public actor ReticulumTransport {
+@@ -671,6 +1071,27 @@ public actor ReticulumTransport {
          destinationLinkCallbacks.keys.map { $0.map { String(format: "%02x", $0) }.joined() }
      }
  
@@ -19979,7 +20430,7 @@ index bbbb4bda..d074ce93 100644
      public func registerDestination(_ destination: Destination) {
          let hash = destination.hash
          destinations[hash] = destination
-@@ -690,6 +1102,18 @@ public actor ReticulumTransport {
+@@ -690,6 +1111,18 @@ public actor ReticulumTransport {
      /// - Parameters:
      ///   - destHash: Destination hash to register callback for
      ///   - callback: Callback invoked when a link is established to this destination
@@ -19998,7 +20449,7 @@ index bbbb4bda..d074ce93 100644
      public func registerDestinationLinkCallback(for destHash: Data, callback: @escaping @Sendable (Link) async -> Void) {
          destinationLinkCallbacks[destHash] = callback
          let hex = destHash.prefix(8).map { String(format: "%02x", $0) }.joined()
-@@ -702,10 +1126,15 @@ public actor ReticulumTransport {
+@@ -702,10 +1135,15 @@ public actor ReticulumTransport {
      ///
      /// - Parameter hash: 16-byte destination hash
      public func unregisterDestination(hash: Data) {
@@ -20014,7 +20465,7 @@ index bbbb4bda..d074ce93 100644
      }
  
      /// Check if a destination hash is registered locally.
-@@ -732,6 +1161,11 @@ public actor ReticulumTransport {
+@@ -732,6 +1170,11 @@ public actor ReticulumTransport {
          guard let iface = interfaces[pathEntry.interfaceId] else {
              return nil
          }
@@ -20026,7 +20477,7 @@ index bbbb4bda..d074ce93 100644
          return iface.hwMtu
      }
  
-@@ -745,6 +1179,16 @@ public actor ReticulumTransport {
+@@ -745,6 +1188,16 @@ public actor ReticulumTransport {
      ///   - identity: Local identity for authentication
      /// - Returns: The created Link actor
      /// - Throws: TransportError if destination has no known path
@@ -20043,7 +20494,7 @@ index bbbb4bda..d074ce93 100644
      public func initiateLink(to destination: Destination, identity: Identity) async throws -> Link {
          // Check we have a path to the destination
          guard await pathTable.hasPath(for: destination.hash) else {
-@@ -767,7 +1211,24 @@ public actor ReticulumTransport {
+@@ -767,7 +1220,29 @@ public actor ReticulumTransport {
          }
  
          // Create link with interface HW_MTU for MTU negotiation
@@ -20052,12 +20503,17 @@ index bbbb4bda..d074ce93 100644
 +        // Material is `destination_hash | ephemeral signing public key` (Link.py `__initiate`).
 +        var stamped: (encryption: Curve25519.KeyAgreement.PrivateKey, signing: Curve25519.Signing.PrivateKey)?
 +        if Stamps.stampLinkRequests, let cost = await announcedLinkCost(for: destination.hash), cost > 0 {
++            // The cost is the other side's say-so, and every retry would pay
++            // it again. Refused before any work when it can't be met in time.
++            guard cost <= Stamps.highestLinkCostTried else {
++                logger.notice("Link request to \(destHex, privacy: .public) not tried: it asks for a stamp of cost \(cost, privacy: .public)")
++                throw TransportError.stampGenerationFailed(destinationHash: destination.hash)
++            }
 +            let signing = Curve25519.Signing.PrivateKey()
 +            let material = destination.hash + signing.publicKey.rawRepresentation
 +            let deadline = Date().addingTimeInterval(Stamps.linkStampTimeout)
-+            let capped = min(cost, Stamps.linkCostCap)
 +            let key = await Task.detached(priority: .userInitiated) {
-+                Stamps.generateStampedKey(material: material, cost: capped, shouldStop: { Date() > deadline || Task.isCancelled })
++                Stamps.generateStampedKey(material: material, cost: cost, shouldStop: { Date() > deadline || Task.isCancelled })
 +            }.value
 +            guard let key, let enc = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: key.privateKey) else {
 +                logger.notice("Stamp generation for link request to \(destHex, privacy: .public) timed out or failed")
@@ -20069,7 +20525,7 @@ index bbbb4bda..d074ce93 100644
  
          // Set send callback - routes via attached interface when known
          // The Link builds complete packets (with header, context, etc.)
-@@ -819,14 +1280,27 @@ public actor ReticulumTransport {
+@@ -819,14 +1294,27 @@ public actor ReticulumTransport {
          let linkId = actualLinkId
          let actualFullHex = actualLinkId.map { String(format: "%02x", $0) }.joined()
          logger.debug("Registering pending link: linkId=\(actualHex) (full: \(actualFullHex)), pendingLinks before: \(self.pendingLinks.count)")
@@ -20098,7 +20554,7 @@ index bbbb4bda..d074ce93 100644
          logger.info("LINKREQUEST sent successfully, waiting for PROOF")
  
          return link
-@@ -865,11 +1339,46 @@ public actor ReticulumTransport {
+@@ -865,11 +1353,46 @@ public actor ReticulumTransport {
          activeLinks.count
      }
  
@@ -20145,7 +20601,7 @@ index bbbb4bda..d074ce93 100644
      // MARK: - Packet Proof Handling
  
      /// Wait for a proof that a link DATA packet was delivered.
-@@ -881,42 +1390,50 @@ public actor ReticulumTransport {
+@@ -881,42 +1404,50 @@ public actor ReticulumTransport {
      /// Used by propagation send to confirm the propagation node accepted the message.
      ///
      /// - Parameters:
@@ -20209,7 +20665,7 @@ index bbbb4bda..d074ce93 100644
      }
  
      /// Remove a pending proof callback (e.g., on send failure).
-@@ -931,7 +1448,9 @@ public actor ReticulumTransport {
+@@ -931,7 +1462,9 @@ public actor ReticulumTransport {
      /// - packet_hash (32 bytes): Full SHA256 hash of the original packet
      /// - signature (64 bytes): Link.sign(packet_hash) — validates delivery
      ///
@@ -20220,7 +20676,7 @@ index bbbb4bda..d074ce93 100644
      ///
      /// - Parameters:
      ///   - packet: PROOF packet received
-@@ -941,8 +1460,8 @@ public actor ReticulumTransport {
+@@ -941,8 +1474,8 @@ public actor ReticulumTransport {
          // elif packet_type == PROOF and destination.type == LINK: ciphertext = data)
          // proof_data = packet_hash(32) + link.sign(packet_hash)(64) = 96 bytes
          let proofData = packet.data
@@ -20231,7 +20687,7 @@ index bbbb4bda..d074ce93 100644
              return
          }
  
-@@ -951,9 +1470,17 @@ public actor ReticulumTransport {
+@@ -951,9 +1484,17 @@ public actor ReticulumTransport {
          logger.debug("Received DATA proof, packetHash=\(proofHex)..., totalLen=\(proofData.count)")
  
          // Check against pending packet proofs (continuation-style API)
@@ -20252,7 +20708,7 @@ index bbbb4bda..d074ce93 100644
          } else {
              // Don't say "no match" here — the callback-style API
              // (`pendingProofCallbacks`, used by LXMF DIRECT) is
-@@ -975,9 +1502,14 @@ public actor ReticulumTransport {
+@@ -975,9 +1516,14 @@ public actor ReticulumTransport {
          // check at the non-link proof path (callback + receipt are
          // both fired non-exclusively).
          let truncatedHash = Data(proofHash.prefix(TRUNCATED_HASH_LENGTH))
@@ -20270,7 +20726,7 @@ index bbbb4bda..d074ce93 100644
          }
  
          // Sweep expired callbacks here too. The non-link proof path
-@@ -1004,13 +1536,17 @@ public actor ReticulumTransport {
+@@ -1004,13 +1550,17 @@ public actor ReticulumTransport {
      ///   - bytes: Encoded packet bytes to send
      ///   - interfaceId: Optional specific interface to send on (nil = all)
      /// - Throws: TransportError if send fails
@@ -20290,7 +20746,7 @@ index bbbb4bda..d074ce93 100644
                  // Fall back to broadcast if the specified interface is unavailable
                  logger.warning("Specified interface \(targetId, privacy: .public) unavailable, falling back to broadcast")
                  try await sendRawBytes(bytes, interfaceId: nil)
-@@ -1031,6 +1567,19 @@ public actor ReticulumTransport {
+@@ -1031,6 +1581,19 @@ public actor ReticulumTransport {
                  logger.debug("Skipping disconnected interface '\(id)'")
                  continue
              }
@@ -20310,7 +20766,7 @@ index bbbb4bda..d074ce93 100644
  
              do {
                  // E8: Apply IFAC per-interface before transmitting
-@@ -1083,6 +1632,38 @@ public actor ReticulumTransport {
+@@ -1083,6 +1646,38 @@ public actor ReticulumTransport {
          try await send(packet: packet)
      }
  
@@ -20349,7 +20805,7 @@ index bbbb4bda..d074ce93 100644
      // MARK: - Outbound Packet Dispatch
  
      /// Send a packet through the transport.
-@@ -1097,13 +1678,15 @@ public actor ReticulumTransport {
+@@ -1097,13 +1692,15 @@ public actor ReticulumTransport {
      ///
      /// - Parameter packet: Packet to send
      /// - Throws: TransportError if send fails
@@ -20367,7 +20823,7 @@ index bbbb4bda..d074ce93 100644
          logger.debug("Packet send: dest=\(destHex), packetType=\(String(describing: packet.header.packetType)), transportType=\(String(describing: packet.header.transportType))")
  
          // Determine dispatch strategy based on header type
-@@ -1120,8 +1703,7 @@ public actor ReticulumTransport {
+@@ -1120,8 +1717,7 @@ public actor ReticulumTransport {
                  // This applies to LINKREQUEST and other packets going to remote destinations
                  let pathEntry = await pathTable.lookup(destinationHash: packet.destination)
                  if let entry = pathEntry {
@@ -20377,7 +20833,7 @@ index bbbb4bda..d074ce93 100644
                  } else {
                      logger.debug("PathEntry NOT found for dest=\(destHex)")
                  }
-@@ -1153,7 +1735,7 @@ public actor ReticulumTransport {
+@@ -1153,7 +1749,7 @@ public actor ReticulumTransport {
                      // interface id, we don't erase the just-learned path.
                      queuePendingPacket(packet, for: packet.destination)
                      await pathTable.remove(destinationHash: packet.destination, ifInterface: staleInterfaceId)
@@ -20386,7 +20842,7 @@ index bbbb4bda..d074ce93 100644
                      logger.info("Queuing packet to \(destHex)... after invalidating stale path; broadcasting skipped")
                      return
                  }
-@@ -1166,12 +1748,12 @@ public actor ReticulumTransport {
+@@ -1166,12 +1762,12 @@ public actor ReticulumTransport {
                     let nextHop = entry.nextHop {
                      // Convert to HEADER_2 for routed delivery (multi-hop)
                      let routedPacket = convertToHeader2(packet: packet, nextHop: nextHop)
@@ -20401,7 +20857,7 @@ index bbbb4bda..d074ce93 100644
                      } else {
                          try await sendToAllInterfaces(routedPacket)
                      }
-@@ -1187,7 +1769,7 @@ public actor ReticulumTransport {
+@@ -1187,7 +1783,7 @@ public actor ReticulumTransport {
                          let outboundId = entry.interfaceId.isEmpty ? nil : entry.interfaceId
                          if let outboundId {
                              logger.debug("Sending as HEADER_1 via specific interface '\(outboundId)'")
@@ -20410,7 +20866,7 @@ index bbbb4bda..d074ce93 100644
                          } else {
                              logger.debug("Sending as HEADER_1 (direct broadcast)")
                              try await sendToAllInterfaces(packet)
-@@ -1208,39 +1790,6 @@ public actor ReticulumTransport {
+@@ -1208,39 +1804,6 @@ public actor ReticulumTransport {
          }
      }
  
@@ -20450,7 +20906,7 @@ index bbbb4bda..d074ce93 100644
      /// Send link data packet on the link's attached interface.
      ///
      /// Link DATA packets are ALWAYS sent as HEADER_1 to the link's
-@@ -1270,7 +1819,7 @@ public actor ReticulumTransport {
+@@ -1270,7 +1833,7 @@ public actor ReticulumTransport {
          }
  
          let linkId = packet.destination
@@ -20459,7 +20915,7 @@ index bbbb4bda..d074ce93 100644
          let attachedId = await activeLinks[linkId]?.attachedInterfaceId
  
          if let attachedId {
-@@ -1327,7 +1876,7 @@ public actor ReticulumTransport {
+@@ -1327,7 +1890,7 @@ public actor ReticulumTransport {
              data: packet.data
          )
  
@@ -20468,7 +20924,7 @@ index bbbb4bda..d074ce93 100644
          logger.debug("HEADER_2 packet encoded: \(encodedHex)...")
  
          return routedPacket
-@@ -1339,12 +1888,11 @@ public actor ReticulumTransport {
+@@ -1339,12 +1902,11 @@ public actor ReticulumTransport {
      /// - Throws: TransportError if all sends fail
      private func sendToAllInterfaces(_ packet: Packet) async throws {
          let encoded = packet.encode()
@@ -20485,7 +20941,7 @@ index bbbb4bda..d074ce93 100644
          logger.debug("First 40 bytes: \(fullHex)")
          var successCount = 0
          var lastError: Error?
-@@ -1355,6 +1903,9 @@ public actor ReticulumTransport {
+@@ -1355,6 +1917,9 @@ public actor ReticulumTransport {
                  logger.debug("Skipping disconnected interface: \(id)")
                  continue
              }
@@ -20495,7 +20951,7 @@ index bbbb4bda..d074ce93 100644
  
              do {
                  // E8: Apply IFAC per-interface before transmitting
-@@ -1378,7 +1929,21 @@ public actor ReticulumTransport {
+@@ -1378,7 +1943,21 @@ public actor ReticulumTransport {
              }
          }
  
@@ -20518,7 +20974,7 @@ index bbbb4bda..d074ce93 100644
      }
  
      /// Send an announce with per-interface mode filtering and bandwidth cap.
-@@ -1391,18 +1956,31 @@ public actor ReticulumTransport {
+@@ -1391,18 +1970,31 @@ public actor ReticulumTransport {
      /// For outbound (originator) announces, sourceMode is nil (we are the source).
      ///
      /// - Parameter packet: Announce packet to send
@@ -20553,7 +21009,7 @@ index bbbb4bda..d074ce93 100644
  
              // Apply AnnounceFilter: for originator announces, sourceMode is nil
              guard AnnounceFilter.shouldForward(
-@@ -1411,29 +1989,25 @@ public actor ReticulumTransport {
+@@ -1411,29 +2003,25 @@ public actor ReticulumTransport {
                  isLocalDestination: isLocal
              ) else {
                  logger.debug("Filtered out announce for \(destHex) on interface '\(id)' (mode=\(String(describing: interface.config.mode)))")
@@ -20597,7 +21053,7 @@ index bbbb4bda..d074ce93 100644
                  continue
              }
  
-@@ -1442,6 +2016,10 @@ public actor ReticulumTransport {
+@@ -1442,6 +2030,10 @@ public actor ReticulumTransport {
                  let transmitData = applyIFAC(raw: encoded, interfaceId: id)
                  try await interface.send(transmitData)
                  successCount += 1
@@ -20608,7 +21064,7 @@ index bbbb4bda..d074ce93 100644
  
                  // Update bandwidth tracking
                  let bitrate = interface.config.bitrate
-@@ -1454,6 +2032,7 @@ public actor ReticulumTransport {
+@@ -1454,6 +2046,7 @@ public actor ReticulumTransport {
                  logger.debug("Sent announce for \(destHex) via '\(id)'")
              } catch {
                  lastError = error
@@ -20616,7 +21072,7 @@ index bbbb4bda..d074ce93 100644
                  logger.warning("Failed to send announce on \(id, privacy: .public): \(error.localizedDescription, privacy: .public)")
              }
          }
-@@ -1466,6 +2045,7 @@ public actor ReticulumTransport {
+@@ -1466,6 +2059,7 @@ public actor ReticulumTransport {
                  logger.debug("Announce for \(destHex, privacy: .public) filtered on all interfaces")
              }
          }
@@ -20624,7 +21080,7 @@ index bbbb4bda..d074ce93 100644
      }
  
      /// Send a packet via path table lookup (routed).
-@@ -1477,14 +2057,14 @@ public actor ReticulumTransport {
+@@ -1477,14 +2071,14 @@ public actor ReticulumTransport {
      /// - Throws: TransportError if send fails (but NOT for missing path)
      private func sendViaPath(_ packet: Packet) async throws {
          let destHash = packet.destination
@@ -20641,7 +21097,7 @@ index bbbb4bda..d074ce93 100644
              return  // Don't throw - packet is queued for later delivery
          }
  
-@@ -1503,7 +2083,7 @@ public actor ReticulumTransport {
+@@ -1503,7 +2097,7 @@ public actor ReticulumTransport {
              // suspension isn't overwritten by our invalidation.
              queuePendingPacket(packet, for: destHash)
              await pathTable.remove(destinationHash: destHash, ifInterface: interfaceId)
@@ -20650,7 +21106,7 @@ index bbbb4bda..d074ce93 100644
              return
          }
  
-@@ -1517,7 +2097,7 @@ public actor ReticulumTransport {
+@@ -1517,7 +2111,7 @@ public actor ReticulumTransport {
          guard interface.state == .connected else {
              logger.warning("Interface '\(interfaceId)' not connected (state=\(String(describing: interface.state))) — queuing packet and re-requesting path")
              queuePendingPacket(packet, for: destHash)
@@ -20659,7 +21115,7 @@ index bbbb4bda..d074ce93 100644
              return
          }
  
-@@ -1525,14 +2105,30 @@ public actor ReticulumTransport {
+@@ -1525,14 +2119,30 @@ public actor ReticulumTransport {
          let encoded = packet.encode()
          logger.debug("Sending \(encoded.count) bytes via '\(interfaceId)' (type=\(String(describing: packet.header.packetType)))")
          do {
@@ -20691,7 +21147,7 @@ index bbbb4bda..d074ce93 100644
      /// Send data directly to a specific interface.
      ///
      /// - Parameters:
-@@ -1556,8 +2152,86 @@ public actor ReticulumTransport {
+@@ -1556,8 +2166,86 @@ public actor ReticulumTransport {
          } catch {
              throw TransportError.sendFailed(interfaceId: interfaceId, underlying: error.localizedDescription)
          }
@@ -20703,8 +21159,8 @@ index bbbb4bda..d074ce93 100644
 +                            emitted: AnnounceQueueEntry.announceEmitted(from: packet.data),
 +                            on: interfaceId, at: Date())
 +        }
-+    }
-+
+     }
+ 
 +    /// Send on the interface a route names, and give the route up if that fails.
 +    private func sendOnRoute(_ data: Data, interfaceId: String, to destination: Data) async throws {
 +        do {
@@ -20713,8 +21169,8 @@ index bbbb4bda..d074ce93 100644
 +            await dropRoute(to: destination, over: interfaceId)
 +            throw error
 +        }
-     }
- 
++    }
++
 +    /// Forget a route whose own interface would not take a packet, and ask for
 +    /// another, so that the next try does not pick the same dead one.
 +    ///
@@ -20778,7 +21234,7 @@ index bbbb4bda..d074ce93 100644
      // MARK: - Inbound Packet Routing
  
      /// Receive and route an inbound packet.
-@@ -1571,9 +2245,12 @@ public actor ReticulumTransport {
+@@ -1571,9 +2259,12 @@ public actor ReticulumTransport {
      /// - Parameters:
      ///   - packet: Received packet
      ///   - interfaceId: ID of interface that received the packet
@@ -20793,7 +21249,7 @@ index bbbb4bda..d074ce93 100644
          onDiagnostic?("[RECV] type=\(packet.header.packetType) dest=\(destHex) from=\(interfaceId) len=\(packet.data.count)")
  
          // C1+C2+C5: packet_filter() equivalent — runs UNCONDITIONALLY (not gated on transportEnabled)
-@@ -1636,18 +2313,21 @@ public actor ReticulumTransport {
+@@ -1636,18 +2327,21 @@ public actor ReticulumTransport {
              }
          }
  
@@ -20820,7 +21276,7 @@ index bbbb4bda..d074ce93 100644
                  radioQualityCache.append((ph, v))
                  if radioQualityCache.count > maxRadioCacheSize { radioQualityCache.removeFirst() }
              }
-@@ -1656,10 +2336,7 @@ public actor ReticulumTransport {
+@@ -1656,10 +2350,7 @@ public actor ReticulumTransport {
          // Route based on packet type
          switch packet.header.packetType {
          case .announce:
@@ -20832,7 +21288,7 @@ index bbbb4bda..d074ce93 100644
              await processAnnounce(packet: packet, from: interfaceId)
  
          case .linkRequest:
-@@ -1670,8 +2347,8 @@ public actor ReticulumTransport {
+@@ -1670,8 +2361,8 @@ public actor ReticulumTransport {
          case .proof:
              // C9+C10: Restructured proof dispatch matching Python priority order.
              // Python checks: link_table → pending_links → active_links → reverse_table → local callbacks
@@ -20843,7 +21299,7 @@ index bbbb4bda..d074ce93 100644
              logger.debug("PROOF received: dest=\(proofDestHex), full=\(proofFullHex), context=0x\(String(format: "%02x", packet.context)), dataLen=\(packet.data.count)")
  
              // C9: Transport link proof forwarding — check linkTable FIRST (before pendingLinks)
-@@ -1711,17 +2388,25 @@ public actor ReticulumTransport {
+@@ -1711,17 +2402,25 @@ public actor ReticulumTransport {
                  }
  
                  // ALSO check local proof callbacks (not exclusive with reverse table)
@@ -20876,7 +21332,7 @@ index bbbb4bda..d074ce93 100644
                  }
  
                  if !handled {
-@@ -1736,13 +2421,25 @@ public actor ReticulumTransport {
+@@ -1736,13 +2435,25 @@ public actor ReticulumTransport {
              pendingProofCallbacks = pendingProofCallbacks.filter { now.timeIntervalSince($0.value.registeredAt) < 300 }
  
          case .data:
@@ -20905,7 +21361,7 @@ index bbbb4bda..d074ce93 100644
              logger.debug("DATA packet received: destType=\(String(describing: packet.header.destinationType)), dest=\(dataDestHex), ctx=0x\(String(format: "%02x", packet.context)), dataLen=\(packet.data.count)")
              if packet.header.destinationType == .link {
                  // Link DATA packet - route to link
-@@ -1776,12 +2473,32 @@ public actor ReticulumTransport {
+@@ -1776,12 +2487,32 @@ public actor ReticulumTransport {
              }
              return
          }
@@ -20939,7 +21395,17 @@ index bbbb4bda..d074ce93 100644
          } catch {
              logger.warning("Failed to parse LINKREQUEST for \(hexPrefix, privacy: .public)...: \(error.localizedDescription, privacy: .public)")
              return
-@@ -1835,7 +2552,7 @@ public actor ReticulumTransport {
+@@ -1822,6 +2553,9 @@ public actor ReticulumTransport {
+         // the resource to be rejected and the link to close prematurely.
+         // NOTE: Callbacks should only CONFIGURE the link here (set strategy,
+         // handlers). Do NOT send data — encryption keys aren't derived yet.
++        // H2: Track which interface the link came in on. Hail patch: known before
++        // the callback, which shares room between the connections by it.
++        await link.setAttachedInterface(interfaceId)
+         if let destCallback = destinationLinkCallbacks[packet.destination] {
+             await destCallback(link)
+             logger.debug("Pre-configured link \(linkIdHex) with destination callbacks")
+@@ -1835,7 +2569,7 @@ public actor ReticulumTransport {
              let linkIdHex = await establishedLink.linkId.prefix(8).map { String(format: "%02x", $0) }.joined()
              diagCallback?("[LINK] \(linkIdHex) established (responder)")
              capturedLogger.info("Link \(linkIdHex) established (responder)")
@@ -20948,7 +21414,7 @@ index bbbb4bda..d074ce93 100644
              if existingEstablishedCallback != nil {
                  diagCallback?("[LINK] invoking dest established callback for \(linkIdHex)")
                  await existingEstablishedCallback?(establishedLink)
-@@ -1851,6 +2568,17 @@ public actor ReticulumTransport {
+@@ -1851,6 +2585,15 @@ public actor ReticulumTransport {
              let proofPacket = try await link.createProofPacket()
              let proofData = proofPacket.encode()
  
@@ -20956,8 +21422,6 @@ index bbbb4bda..d074ce93 100644
 +            // it: from a phone next to this one it is back in milliseconds, and
 +            // it used to find no such link and be dropped.
 +            try await link.deriveResponderKeys()
-+            // H2: Track which interface the link was established on
-+            await link.setAttachedInterface(interfaceId)
 +            activeLinks[incomingRequest.linkId] = link
 +            // Someone who opens a link and goes quiet doesn't get to keep it.
 +            await link.startEstablishmentTimeout(
@@ -20966,7 +21430,7 @@ index bbbb4bda..d074ce93 100644
              logger.info("Sending PROOF (\(proofData.count) bytes) for link \(linkIdHex)")
  
              // Send PROOF via the interface that received the request.
-@@ -1869,19 +2597,11 @@ public actor ReticulumTransport {
+@@ -1869,19 +2612,11 @@ public actor ReticulumTransport {
                  try await sendRawBytes(proofData)
              }
  
@@ -20987,7 +21451,7 @@ index bbbb4bda..d074ce93 100644
              await link.close(reason: TeardownReason.timeout)
          }
      }
-@@ -1893,15 +2613,18 @@ public actor ReticulumTransport {
+@@ -1893,15 +2628,18 @@ public actor ReticulumTransport {
  
      /// Handle PROOF for a pending link.
      ///
@@ -21009,7 +21473,7 @@ index bbbb4bda..d074ce93 100644
          logger.debug("Processing PROOF for dest=\(proofDestHex), data length=\(packet.data.count) bytes, data: \(proofDataHex)...")
  
          // C12: LRPROOF hop count check on local delivery
-@@ -1912,17 +2635,15 @@ public actor ReticulumTransport {
+@@ -1912,17 +2650,15 @@ public actor ReticulumTransport {
  
          do {
              logger.debug("Calling link.processProof...")
@@ -21034,7 +21498,7 @@ index bbbb4bda..d074ce93 100644
              // M10: Mark path as responsive after successful link establishment
              let destHash = await link.destinationHash
              await pathTable.markPathResponsive(destHash)
-@@ -1930,18 +2651,33 @@ public actor ReticulumTransport {
+@@ -1930,20 +2666,35 @@ public actor ReticulumTransport {
              // L5: Record LRPROOF hash to prevent re-processing on shared-medium interfaces
              await packetHashlist.record(packet.getFullHash())
  
@@ -21054,25 +21518,27 @@ index bbbb4bda..d074ce93 100644
              await link.close(reason: .proofInvalid)
              pendingLinks.removeValue(forKey: packet.destination)
 +            activeLinks.removeValue(forKey: packet.destination)
-+
-+            let hexPrefix = packet.destination.prefix(4).logHex
-+            logger.warning("Link \(hexPrefix, privacy: .public)... could not be set up: \(error.localizedDescription, privacy: .public)")
-+        }
-+    }
  
 -            let hexPrefix = packet.destination.prefix(4).map { String(format: "%02x", $0) }.joined()
 -            logger.warning("Link \(hexPrefix, privacy: .public)... PROOF validation failed: \(error.localizedDescription, privacy: .public)")
++            let hexPrefix = packet.destination.prefix(4).logHex
++            logger.warning("Link \(hexPrefix, privacy: .public)... could not be set up: \(error.localizedDescription, privacy: .public)")
+         }
+     }
+ 
 +    /// Move a link from pending to active, or end one given up on meanwhile.
 +    private func activate(_ link: Link, linkId: Data) async {
 +        guard pendingLinks.removeValue(forKey: linkId) != nil else {
 +            await link.close(reason: .initiatorClosed)
 +            return
-         }
++        }
 +        activeLinks[linkId] = link
-     }
- 
++    }
++
      /// Handle announce PROOF (path request response).
-@@ -1967,9 +2703,8 @@ public actor ReticulumTransport {
+     ///
+     /// - Parameters:
+@@ -1967,9 +2718,8 @@ public actor ReticulumTransport {
      ///
      /// - Parameter packet: Link DATA packet
      private func handleLinkData(_ packet: Packet, from interfaceId: String) async {
@@ -21084,7 +21550,7 @@ index bbbb4bda..d074ce93 100644
  
          guard let link = activeLinks[packet.destination] else {
              // Not a local link — try forwarding if transport is enabled
-@@ -2007,8 +2742,7 @@ public actor ReticulumTransport {
+@@ -2007,8 +2757,7 @@ public actor ReticulumTransport {
          // Python RNS Packet.pack(): context RESOURCE (0x01) is NOT link-encrypted
          // Other resource contexts (0x02-0x07) ARE link-encrypted
          if ResourcePacketContext.isResourceContext(packet.context) {
@@ -21094,7 +21560,7 @@ index bbbb4bda..d074ce93 100644
  
              if packet.context == ResourcePacketContext.resource {
                  // Data parts (0x01): NOT link-encrypted, pass through directly
-@@ -2050,7 +2784,7 @@ public actor ReticulumTransport {
+@@ -2050,7 +2799,7 @@ public actor ReticulumTransport {
                  if plaintext == expectedLinkId {
                      await link.close(reason: .destinationClosed)
                      activeLinks.removeValue(forKey: packet.destination)
@@ -21103,7 +21569,7 @@ index bbbb4bda..d074ce93 100644
                      logger.info("Link \(hexPrefix) closed by remote peer (verified)")
                  } else {
                      logger.warning("LINKCLOSE payload mismatch, ignoring")
-@@ -2074,12 +2808,12 @@ public actor ReticulumTransport {
+@@ -2074,12 +2823,12 @@ public actor ReticulumTransport {
                      let plaintext = try await link.decrypt(packet.data)
                      logger.debug("Decrypted LRRTT: \(plaintext.count) bytes")
                      try await link.processLRRTT(plaintext)
@@ -21120,7 +21586,7 @@ index bbbb4bda..d074ce93 100644
                  }
              } else {
                  logger.debug("Ignoring LRRTT (initiator=\(isInitiator), state=\(String(describing: linkState)))")
-@@ -2105,8 +2839,20 @@ public actor ReticulumTransport {
+@@ -2105,8 +2854,20 @@ public actor ReticulumTransport {
              do {
                  let plaintext = try await link.decrypt(packet.data)
                  logger.debug("Decrypted REQUEST: \(plaintext.count) bytes")
@@ -21143,7 +21609,7 @@ index bbbb4bda..d074ce93 100644
              } catch {
                  logger.error("Failed to decrypt REQUEST: \(error.localizedDescription)")
              }
-@@ -2145,12 +2891,10 @@ public actor ReticulumTransport {
+@@ -2145,12 +2906,10 @@ public actor ReticulumTransport {
          // Everything here is regular encrypted link data (context 0x00 = NONE).
          do {
              let plaintext = try await link.decrypt(packet.data)
@@ -21158,7 +21624,7 @@ index bbbb4bda..d074ce93 100644
              let delivered = await link.deliverToPacketCallback(data: plaintext, packet: packet)
              if delivered {
                  logger.debug("Delivered to packet callback, dataLen=\(plaintext.count)")
-@@ -2163,15 +2907,19 @@ public actor ReticulumTransport {
+@@ -2163,15 +2922,19 @@ public actor ReticulumTransport {
              // [dest_hash:16][source_hash:16][signature:64][msgpack_payload]
              // Extract destination hash from first 16 bytes and deliver to that callback
              guard plaintext.count >= 16 else {
@@ -21182,13 +21648,13 @@ index bbbb4bda..d074ce93 100644
  
              // Deliver to the LXMF destination's callback. Pass the
              // ORIGINAL link packet — its destination is the linkId,
-@@ -2183,17 +2931,39 @@ public actor ReticulumTransport {
+@@ -2183,17 +2946,39 @@ public actor ReticulumTransport {
              // the original link-DATA packet — DIRECT delivery would
              // never advance to `delivered` for the sender even though
              // the message arrived correctly.
 +            //
 +            // The receiving interface is attached here as the plain-packet
-+            // path does (Skywave patch). It is local metadata, not part of
++            // path does (Hail patch). It is local metadata, not part of
 +            // the wire bytes, so the hashes above are unchanged; without it
 +            // every DIRECT message arrived with no interface recorded.
 +            var linkPacket = packet
@@ -21224,7 +21690,7 @@ index bbbb4bda..d074ce93 100644
      /// Check if data has valid LXMF message structure.
      ///
      /// LXMF messages have format: [dest_hash:16][source_hash:16][signature:64][msgpack]
-@@ -2242,11 +3012,9 @@ public actor ReticulumTransport {
+@@ -2242,11 +3027,9 @@ public actor ReticulumTransport {
      ///   - interfaceId: ID of interface that received the packet
      private func handleRegularData(_ packet: Packet, from interfaceId: String) async {
          let destHash = packet.destination
@@ -21238,7 +21704,7 @@ index bbbb4bda..d074ce93 100644
  
          // Check if destination is local
          guard let destination = destinations[destHash] else {
-@@ -2262,7 +3030,7 @@ public actor ReticulumTransport {
+@@ -2262,7 +3045,7 @@ public actor ReticulumTransport {
              return
          }
  
@@ -21247,7 +21713,7 @@ index bbbb4bda..d074ce93 100644
  
          // Determine data to deliver - decrypt if needed
          var deliveryData = packet.data
-@@ -2308,7 +3076,7 @@ public actor ReticulumTransport {
+@@ -2308,7 +3091,7 @@ public actor ReticulumTransport {
                      deliveryData = try identity.decrypt(packet.data, identityHash: identityHash)
                  }
  
@@ -21256,7 +21722,7 @@ index bbbb4bda..d074ce93 100644
                  logger.debug("Decrypted SINGLE packet: \(deliveryData.count) bytes, data[0:16]=\(dataHex)")
              } catch {
                  logger.error("Decryption failed: \(error.localizedDescription)")
-@@ -2351,6 +3119,7 @@ public actor ReticulumTransport {
+@@ -2351,6 +3134,7 @@ public actor ReticulumTransport {
          // from the proof destination's type, and using .plain produces a malformed proof
          // that Python/Android receivers cannot validate against the original packet.
          if packet.header.destinationType == .single,
@@ -21264,7 +21730,7 @@ index bbbb4bda..d074ce93 100644
             let identity = destination.identity,
             identity.hasPrivateKeys {
              do {
-@@ -2429,10 +3198,39 @@ public actor ReticulumTransport {
+@@ -2429,10 +3213,39 @@ public actor ReticulumTransport {
              interfaceMode: mode
          )
  
@@ -21305,7 +21771,7 @@ index bbbb4bda..d074ce93 100644
              logger.debug("Announce ignored (\(String(describing: reason), privacy: .public)) for \(hexPrefix, privacy: .public)...")
  
          case .recorded(let destHash):
-@@ -2464,12 +3262,12 @@ public actor ReticulumTransport {
+@@ -2464,12 +3277,12 @@ public actor ReticulumTransport {
                      }
                  }
              }
@@ -21320,7 +21786,7 @@ index bbbb4bda..d074ce93 100644
              let isLocal = isLocalDestination(destHash)
  
              // L2: Local rebroadcast detection (moved here, after validation)
-@@ -2641,42 +3439,26 @@ public actor ReticulumTransport {
+@@ -2641,42 +3454,26 @@ public actor ReticulumTransport {
              }
  
              for (id, interface) in interfaces {
@@ -21371,7 +21837,7 @@ index bbbb4bda..d074ce93 100644
                  if action.attachedInterfaceId == nil {
                      let outgoingMode = interface.config.mode
                      let isLocal = isLocalDestination(action.destinationHash)
-@@ -2689,10 +3471,38 @@ public actor ReticulumTransport {
+@@ -2689,10 +3486,38 @@ public actor ReticulumTransport {
                      }
                  }
  
@@ -21410,7 +21876,7 @@ index bbbb4bda..d074ce93 100644
  
                      // C14: Update announce bandwidth tracking
                      let bitrate = interface.config.bitrate
-@@ -2720,54 +3530,77 @@ public actor ReticulumTransport {
+@@ -2720,54 +3545,77 @@ public actor ReticulumTransport {
              )
          }
          heldAnnounces.removeAll()
@@ -21521,7 +21987,7 @@ index bbbb4bda..d074ce93 100644
              }
          }
          for (linkId, link) in activeLinks {
-@@ -2786,16 +3619,56 @@ public actor ReticulumTransport {
+@@ -2786,16 +3634,56 @@ public actor ReticulumTransport {
          tableCullCounter += 1
          guard tableCullCounter % 5 == 0 else { return }
          let activeIds = Set(interfaces.keys)
@@ -21580,7 +22046,7 @@ index bbbb4bda..d074ce93 100644
          let now = Date()
          discoveryPathRequests = discoveryPathRequests.filter { $0.value.timeout > now }
      }
-@@ -2810,6 +3683,7 @@ public actor ReticulumTransport {
+@@ -2810,6 +3698,7 @@ public actor ReticulumTransport {
                  try? await Task.sleep(for: .seconds(1))
                  guard let self = self else { break }
                  await self.processAnnounceRetransmissions()
@@ -21588,7 +22054,7 @@ index bbbb4bda..d074ce93 100644
                  await self.cleanupDiscoveryPathRequests()
                  await self.cullTransportTables()
                  await self.periodicTableCleanup()
-@@ -2833,14 +3707,33 @@ public actor ReticulumTransport {
+@@ -2833,14 +3722,33 @@ public actor ReticulumTransport {
      ///   - identity: Identity whose hash is used as transport_id in HEADER_2 packets.
      ///               Required when enabling; ignored when disabling.
      public func setTransportEnabled(_ enabled: Bool, identity: Identity? = nil) {
@@ -21622,7 +22088,7 @@ index bbbb4bda..d074ce93 100644
              Task { await packetHashlist.save() }
              linkTable.removeAll()
              reverseTable.removeAll()
-@@ -3020,18 +3913,28 @@ public actor ReticulumTransport {
+@@ -3020,18 +3928,28 @@ public actor ReticulumTransport {
  
      // MARK: - E13: Receipt Registration
  
@@ -21660,7 +22126,7 @@ index bbbb4bda..d074ce93 100644
      }
  
      // MARK: - Path Table Access
-@@ -3100,25 +4003,16 @@ public actor ReticulumTransport {
+@@ -3100,25 +4018,16 @@ public actor ReticulumTransport {
          return discoveryPathRequests[destinationHash] != nil
      }
  
@@ -21693,7 +22159,7 @@ index bbbb4bda..d074ce93 100644
      }
  
      /// Record a path entry in the path table.
-@@ -3155,11 +4049,96 @@ public actor ReticulumTransport {
+@@ -3155,11 +4064,96 @@ public actor ReticulumTransport {
      /// Reference: Python RNS Transport.request_path() lines 2541-2588
      ///
      /// - Parameter destinationHash: 16-byte destination hash to request path for
@@ -21793,7 +22259,7 @@ index bbbb4bda..d074ce93 100644
              return
          }
  
-@@ -3178,12 +4157,30 @@ public actor ReticulumTransport {
+@@ -3178,12 +4172,30 @@ public actor ReticulumTransport {
          _ = requestTag.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
  
          // Path request data: destination_hash (16) [+ transport_id (16)] + request_tag (16)
@@ -21827,7 +22293,7 @@ index bbbb4bda..d074ce93 100644
          // Compute destination hash for "Transport.path.request" (PLAIN destination)
          let pathRequestDestHash = Destination.plainHash(appName: "rnstransport", aspects: ["path", "request"])
  
-@@ -3198,23 +4195,25 @@ public actor ReticulumTransport {
+@@ -3198,23 +4210,25 @@ public actor ReticulumTransport {
              hopCount: 0
          )
  
@@ -21864,7 +22330,7 @@ index bbbb4bda..d074ce93 100644
                  sentCount += 1
                  logger.debug("Path request sent via interface: \(id, privacy: .public)")
              } catch {
-@@ -3366,6 +4365,10 @@ public actor ReticulumTransport {
+@@ -3366,6 +4380,10 @@ public actor ReticulumTransport {
              tagBytes = nil
          }
  
@@ -21875,7 +22341,7 @@ index bbbb4bda..d074ce93 100644
          // Dedup via unique_tag
          guard let tag = tagBytes else { return }
          let uniqueTag = destinationHash + tag
-@@ -3392,6 +4395,13 @@ public actor ReticulumTransport {
+@@ -3392,6 +4410,13 @@ public actor ReticulumTransport {
              pendingLocalPathRequests[destinationHash] = receivingInterfaceId ?? ""
          }
  
@@ -21889,7 +22355,7 @@ index bbbb4bda..d074ce93 100644
          // 1. Check local destinations
          if let localDest = destinations[destinationHash] {
              onDiagnostic?("[PATH_REQ] \(destHex) is LOCAL, responding with announce")
-@@ -3434,15 +4444,26 @@ public actor ReticulumTransport {
+@@ -3434,15 +4459,26 @@ public actor ReticulumTransport {
  
              logger.info("Forwarding path request for \(destHex, privacy: .public) to other interfaces")
              discoveryPathRequests[destinationHash] = (
@@ -21919,7 +22385,7 @@ index bbbb4bda..d074ce93 100644
              }
          }
      }
-@@ -3467,14 +4488,13 @@ public actor ReticulumTransport {
+@@ -3467,14 +4503,13 @@ public actor ReticulumTransport {
  
          Task { [weak self] in
              guard let self = self else { return }
@@ -21939,7 +22405,7 @@ index bbbb4bda..d074ce93 100644
              }
          }
      }
-@@ -3506,7 +4526,9 @@ public actor ReticulumTransport {
+@@ -3506,7 +4541,9 @@ public actor ReticulumTransport {
  
          let header = PacketHeader(
              headerType: .header1,
@@ -21950,7 +22416,7 @@ index bbbb4bda..d074ce93 100644
              hasIFAC: false,
              transportType: .broadcast,
              destinationType: .single,
-@@ -3552,12 +4574,13 @@ public actor ReticulumTransport {
+@@ -3552,12 +4589,13 @@ public actor ReticulumTransport {
      /// Send a path request on a specific interface (for forwarding).
      ///
      /// Reference: Python Transport.py:2541-2588
@@ -21965,7 +22431,7 @@ index bbbb4bda..d074ce93 100644
  
          let pathRequestDestHash = Destination.plainHash(appName: "rnstransport", aspects: ["path", "request"])
          let header = PacketHeader(
-@@ -3580,7 +4603,7 @@ public actor ReticulumTransport {
+@@ -3580,7 +4618,7 @@ public actor ReticulumTransport {
  
          guard let interface = interfaces[interfaceId] else { return }
          do {
@@ -21974,7 +22440,7 @@ index bbbb4bda..d074ce93 100644
          } catch {
              logger.warning("Failed to forward path request via \(interfaceId, privacy: .public)")
          }
-@@ -3605,16 +4628,14 @@ public actor ReticulumTransport {
+@@ -3605,16 +4643,14 @@ public actor ReticulumTransport {
          let deadline = Date().addingTimeInterval(timeout)
          while Date() < deadline {
              if await pathTable.hasPath(for: destinationHash) { return true }
@@ -21994,7 +22460,7 @@ index bbbb4bda..d074ce93 100644
  }
  
  // MARK: - Internal Handlers
-@@ -3632,15 +4653,69 @@ extension ReticulumTransport {
+@@ -3632,15 +4668,69 @@ extension ReticulumTransport {
          // transport reaches .connected. App-side gating decides which trigger
          // is meaningful.
          if case .connected = state {
@@ -22066,7 +22532,7 @@ index bbbb4bda..d074ce93 100644
          logger.debug("Packet received: \(data.count) bytes from interface \(interfaceId), raw: \(hexDump)...")
  
          // E8: IFAC validation — must happen before packet parsing
-@@ -3652,16 +4727,11 @@ extension ReticulumTransport {
+@@ -3652,16 +4742,11 @@ extension ReticulumTransport {
          // Parse the data into a packet
          do {
              let packet = try Packet(from: validatedData)
@@ -22086,7 +22552,7 @@ index bbbb4bda..d074ce93 100644
              }
          } catch {
              logger.error("Failed to parse packet from interface \(interfaceId): \(error.localizedDescription)")
-@@ -3681,13 +4751,37 @@ extension ReticulumTransport {
+@@ -3681,13 +4766,37 @@ extension ReticulumTransport {
  ///
  /// Since actors cannot directly conform to @MainActor protocols, this wrapper
  /// receives delegate callbacks and forwards them to the actor asynchronously.
@@ -22125,7 +22591,7 @@ index bbbb4bda..d074ce93 100644
      public func interface(id: String, didChangeState state: InterfaceState) {
          guard let transport = transport else { return }
          Task {
-@@ -3696,10 +4790,13 @@ public final class TransportDelegateWrapper: InterfaceDelegate, @unchecked Senda
+@@ -3696,10 +4805,13 @@ public final class TransportDelegateWrapper: InterfaceDelegate, @unchecked Senda
      }
  
      public func interface(id: String, didReceivePacket data: Data) {
@@ -23923,6 +24389,34 @@ index eaffc8c8..ccecf280 100644
 +        XCTAssertThrowsError(try ResourceAdvertisement.unpack(advertisement))
 +    }
  }
+diff --git a/Tests/ReticulumSwiftTests/BluetoothRestorationTests.swift b/Tests/ReticulumSwiftTests/BluetoothRestorationTests.swift
+new file mode 100644
+index 00000000..d41bd67f
+--- /dev/null
++++ b/Tests/ReticulumSwiftTests/BluetoothRestorationTests.swift
+@@ -0,0 +1,22 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++//
++// Copyright (c) 2026 Horsfall Labs LLC
++
++// CoreBluetooth ends an app that uses a restore identifier without declaring
++// the background mode, so nothing but the declared mode may allow one.
++
++#if !os(macOS)
++import XCTest
++@testable import ReticulumSwift
++
++final class BluetoothRestorationTests: XCTestCase {
++    func testOnlyTheDeclaredModeAllowsAnIdentifier() {
++        XCTAssertTrue(BluetoothRestoration.isAllowed(backgroundModes: ["fetch", "bluetooth-central"]))
++        XCTAssertFalse(BluetoothRestoration.isAllowed(backgroundModes: nil))
++        XCTAssertFalse(BluetoothRestoration.isAllowed(backgroundModes: []))
++        XCTAssertFalse(BluetoothRestoration.isAllowed(backgroundModes: ["fetch", "bluetooth-peripheral"]))
++    }
++}
++#endif
 diff --git a/Tests/ReticulumSwiftTests/DirectRouteTests.swift b/Tests/ReticulumSwiftTests/DirectRouteTests.swift
 new file mode 100644
 index 00000000..a3ccccf8
@@ -25664,6 +26158,51 @@ index 00000000..77774be9
 +        await listener.disconnect()
 +    }
 +}
+diff --git a/Tests/ReticulumSwiftTests/IdentityPublicKeyTests.swift b/Tests/ReticulumSwiftTests/IdentityPublicKeyTests.swift
+new file mode 100644
+index 00000000..0be9106b
+--- /dev/null
++++ b/Tests/ReticulumSwiftTests/IdentityPublicKeyTests.swift
+@@ -0,0 +1,39 @@
++// Copyright (c) 2026 Horsfall Labs LLC All rights reserved.
++// Written by Blake Horsfall.
++
++import CryptoKit
++import XCTest
++@testable import ReticulumSwift
++
++/// The public keys are stored when an identity is made. They have to be the ones
++/// its private keys give, however it was made: its address depends on them.
++final class IdentityPublicKeyTests: XCTestCase {
++
++    func testPublicKeysAreThoseOfThePrivateKeys() throws {
++        let encryption = Curve25519.KeyAgreement.PrivateKey()
++        let signing = Curve25519.Signing.PrivateKey()
++        let expected = encryption.publicKey.rawRepresentation + signing.publicKey.rawRepresentation
++
++        // The leading byte makes a slice, whose indices don't start at 0.
++        let both = (Data([0]) + encryption.rawRepresentation + signing.rawRepresentation).dropFirst()
++        let made = [
++            Identity(encryptionPrivateKey: encryption, signingPrivateKey: signing),
++            try Identity(encryptionPrivateKeyBytes: encryption.rawRepresentation,
++                         signingPrivateKeyBytes: signing.rawRepresentation),
++            try Identity(privateKeyBytes: both),
++            try Identity(publicKeyBytes: expected),
++        ]
++        for identity in made {
++            XCTAssertEqual(identity.publicKeys, expected)
++            XCTAssertEqual(identity.hash, Data(SHA256.hash(data: expected)).prefix(16))
++        }
++        XCTAssertEqual(made.map(\.hasPrivateKeys), [true, true, true, false])
++    }
++
++    func testANewIdentityKeepsItsAddressWhenRestored() throws {
++        let new = Identity()
++        let encryption = try XCTUnwrap(new.encryptionPrivateKey).rawRepresentation
++        let signing = try XCTUnwrap(new.signingPrivateKey).rawRepresentation
++        XCTAssertEqual(try Identity(privateKeyBytes: encryption + signing).hash, new.hash)
++    }
++}
 diff --git a/Tests/ReticulumSwiftTests/InboundLimitsTests.swift b/Tests/ReticulumSwiftTests/InboundLimitsTests.swift
 new file mode 100644
 index 00000000..f0a873fa
@@ -27235,6 +27774,51 @@ index bc0f3556..fd0afabc 100644
          let proofHeader = PacketHeader(
              headerType: .header1,
              hasContext: false,
+diff --git a/Tests/ReticulumSwiftTests/LinkRequestTests.swift b/Tests/ReticulumSwiftTests/LinkRequestTests.swift
+new file mode 100644
+index 00000000..b9be89f0
+--- /dev/null
++++ b/Tests/ReticulumSwiftTests/LinkRequestTests.swift
+@@ -0,0 +1,39 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++//
++// Copyright (c) 2026 Horsfall Labs LLC
++
++import XCTest
++import CryptoKit
++@testable import ReticulumSwift
++
++final class LinkRequestTests: XCTestCase {
++
++    private func request() -> LinkRequest {
++        LinkRequest(destination: Destination(identity: Identity(), appName: "test", aspects: ["link"], direction: .out))
++    }
++
++    func testBothEndsWorkOutTheSameLinkId() throws {
++        let request = request()
++        let packet = request.packet()
++        XCTAssertEqual(packet.data, request.requestData)
++        XCTAssertEqual(request.requestData.count, 67)
++        XCTAssertEqual(request.requestData.prefix(32), request.ephemeralEncryptionPrivateKey.publicKey.rawRepresentation)
++        XCTAssertEqual(request.requestData.dropFirst(32).prefix(32), request.ephemeralSigningPrivateKey.publicKey.rawRepresentation)
++        XCTAssertEqual(try IncomingLinkRequest(data: request.requestData, packet: packet).linkId, request.linkId)
++    }
++
++    /// The side that opened a link reads its ID for every packet, so a
++    /// read must cost next to nothing.
++    func testTheLinkIdIsWorkedOutOnce() {
++        let clock = ContinuousClock()
++        let made = clock.measure { for _ in 0..<50 { _ = request() } }
++        let one = request()
++        var sizes = 0
++        let read = clock.measure { for _ in 0..<10_000 { sizes += one.linkId.count } }
++        XCTAssertEqual(sizes, 160_000)
++        print("MEASURED \(read) to read, \(made) to make")
++        XCTAssertLessThan(read, made, "10,000 reads take less than making 50")
++    }
++}
 diff --git a/Tests/ReticulumSwiftTests/LogHexTests.swift b/Tests/ReticulumSwiftTests/LogHexTests.swift
 new file mode 100644
 index 00000000..7088b1dc
@@ -28862,10 +29446,10 @@ index 38a055dd..398e50ef 100644
      // MARK: - Path 4: Worse hops + not expired + fresher emission + new blob
 diff --git a/Tests/ReticulumSwiftTests/PathTablePersistenceTests.swift b/Tests/ReticulumSwiftTests/PathTablePersistenceTests.swift
 new file mode 100644
-index 00000000..72b4dea9
+index 00000000..38802dcc
 --- /dev/null
 +++ b/Tests/ReticulumSwiftTests/PathTablePersistenceTests.swift
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,300 @@
 +// This Source Code Form is subject to the terms of the Mozilla Public
 +// License, v. 2.0. If a copy of the MPL was not distributed with this
 +// file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -28874,7 +29458,7 @@ index 00000000..72b4dea9
 +//  PathTablePersistenceTests.swift
 +//  ReticulumSwiftTests
 +//
-+//  The on-disk path table, which Skywave switched on in build 25 after a
++//  The on-disk path table, which Hail switched on in build 25 after a
 +//  tester's every route vanished each time iOS relaunched the app. The SQLite
 +//  half of PathTable had existed for a long time and had never run in
 +//  production, so these pin the behaviour it is now relied on for.
@@ -28970,6 +29554,34 @@ index 00000000..72b4dea9
 +        XCTAssertEqual(restored?.nextHop, Data(repeating: 0x20, count: 16))
 +        XCTAssertEqual(restored?.ratchet, Data(repeating: 0x33, count: 32))
 +        XCTAssertEqual(restored?.publicKeys, written.publicKeys)
++    }
++
++    /// A row's blobs, as written by this version and by those before it.
++    func testRandomBlobsAreReadFromTheirText() {
++        func read(_ text: String) -> [Data] {
++            Array(text.utf8).withUnsafeBufferPointer { PathTable.decodeRandomBlobs($0) }
++        }
++        XCTAssertEqual(read(#"["00ff","0a1B2c"]"#), [Data([0x00, 0xFF]), Data([0x0A, 0x1B, 0x2C])])
++        XCTAssertEqual(read(#"[ "00ff" , "0a" ]"#), [Data([0x00, 0xFF]), Data([0x0A])])
++        XCTAssertEqual(read("[]"), [])
++        XCTAssertEqual(read(""), [])
++        XCTAssertEqual(read(#"["0"]"#), [])
++        XCTAssertEqual(read(#"["zz"]"#), [])
++        XCTAssertEqual(read(#"["00ff"#), [])
++    }
++
++    func testAFullHistoryOfBlobsSurvivesARelaunch() async throws {
++        let blobs = (0..<64).map { blob(UInt64(1_000 + $0)) }
++        var written = entry(via: "tcp-hub", emitted: 1_000)
++        written.randomBlobs = blobs
++        do {
++            let first = try PathTable(databasePath: databasePath)
++            await first.loadPersisted()
++            await first.record(entry: written)
++            await first.flush()
++        }
++        let restored = await (try reopened()).lookup(destinationHash: destination)
++        XCTAssertEqual(restored?.randomBlobs, blobs)
 +    }
 +
 +    func testExpiredRoutesAreNotRestoredAndAreDeleted() async throws {
@@ -30637,7 +31249,7 @@ index 00000000..78fcceb0
 +}
 diff --git a/Tests/ReticulumSwiftTests/RelayModeTests.swift b/Tests/ReticulumSwiftTests/RelayModeTests.swift
 new file mode 100644
-index 00000000..ae4eb6aa
+index 00000000..41273a4a
 --- /dev/null
 +++ b/Tests/ReticulumSwiftTests/RelayModeTests.swift
 @@ -0,0 +1,122 @@
@@ -30654,7 +31266,7 @@ index 00000000..ae4eb6aa
 +//  Switching relaying on and off, and the tally it keeps.
 +//
 +//  The forwarding itself is covered elsewhere; what is new here is that
-+//  anything ever *enables* it. Skywave shipped nine builds with
++//  anything ever *enables* it. Hail shipped nine builds with
 +//  `transportEnabled` declared, defaulted false, and assigned by nothing.
 +//
 +
@@ -31121,11 +31733,11 @@ index 00000000..dbe10b74
 +}
 diff --git a/Tests/ReticulumSwiftTests/ResourceAppFlagTests.swift b/Tests/ReticulumSwiftTests/ResourceAppFlagTests.swift
 new file mode 100644
-index 00000000..0a078381
+index 00000000..9ba1ba9c
 --- /dev/null
 +++ b/Tests/ReticulumSwiftTests/ResourceAppFlagTests.swift
 @@ -0,0 +1,48 @@
-+// Copyright (c) 2026 Skywave. RNS 1.6 Resource `app_flag` (bit 6), Resource.py:186/262/796/1343.
++// Copyright (c) 2026 Hail. RNS 1.6 Resource `app_flag` (bit 6), Resource.py:186/262/796/1343.
 +
 +import XCTest
 +import CryptoKit
@@ -32761,6 +33373,140 @@ index 00000000..a44a1b08
 +        XCTAssertEqual(after, 0)
 +    }
 +}
+diff --git a/Tests/ReticulumSwiftTests/ResourceTurnTests.swift b/Tests/ReticulumSwiftTests/ResourceTurnTests.swift
+new file mode 100644
+index 00000000..55510e29
+--- /dev/null
++++ b/Tests/ReticulumSwiftTests/ResourceTurnTests.swift
+@@ -0,0 +1,128 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++//
++//  ResourceTurnTests.swift
++//  ReticulumSwiftTests
++//
++//  A link carries one outgoing transfer at a time, as Python's does. See
++//  port-deviations.md, "One outgoing transfer at a time on a link".
++//
++
++import XCTest
++@testable import ReticulumSwift
++
++final class ResourceTurnTests: XCTestCase {
++
++    /// What crossed the wire, in order.
++    private actor Wire {
++        private(set) var offered = 0
++        private(set) var proven = 0
++        private(set) var mostAtOnce = 0
++        func offer() { offered += 1; mostAtOnce = max(mostAtOnce, offered - proven) }
++        func prove() { proven += 1 }
++    }
++
++    private actor Ended: ResourceCallbacks {
++        private(set) var hashes: [Data] = []
++        private(set) var neverOffered = 0
++        private(set) var unanswered = 0
++        func resourceConcluded(_ resource: Resource) async {
++            if let hash = await resource.hash { hashes.append(hash) }
++            if await resource.neverOffered { neverOffered += 1 }
++            if await resource.offerWentUnanswered { unanswered += 1 }
++        }
++    }
++
++    private func payload(_ size: Int) -> Data { Data((0..<size).map { _ in UInt8.random(in: 0...255) }) }
++
++    private func wait(_ limit: TimeInterval = 20, until done: () async -> Bool) async throws {
++        let end = Date().addingTimeInterval(limit)
++        while await !done(), Date() < end { try await Task.sleep(nanoseconds: 20_000_000) }
++    }
++
++    /// Five handed over together arrive one after another, in that order, a
++    /// split one among them.
++    func testTransfersHandedOverTogetherTakeTurns() async throws {
++        let wire = Wire(), ended = Ended()
++        let pair = try await TransferPair(toReceiver: { context, _ in
++            if context == ResourcePacketContext.resourceAdvertisement { await wire.offer() }
++            return true
++        }, toSender: { context, _ in
++            if context == ResourcePacketContext.resourceProof { await wire.prove() }
++            return true
++        })
++        defer { pair.stop() }
++        await pair.sender.setResourceCallbacks(ended)
++
++        var sent: [Resource] = []
++        for size in [3_000, 9_000, 1_200_000, 2_000, 4_000] {
++            sent.append(try await pair.sender.sendResource(data: payload(size)))
++        }
++        try await wait { await ended.hashes.count == sent.count }
++
++        var expected: [Data] = []
++        for resource in sent {
++            let state = await resource.state
++            XCTAssertEqual(state, .complete)
++            expected.append(await resource.hash ?? Data())
++        }
++        let hashes = await ended.hashes
++        XCTAssertEqual(hashes, expected)
++    }
++
++    /// The same, counting offers: the second goes out once the first is proven.
++    func testTheNextIsOfferedOnceTheOneBeforeIsProven() async throws {
++        let wire = Wire(), ended = Ended()
++        let pair = try await TransferPair(toReceiver: { context, _ in
++            if context == ResourcePacketContext.resourceAdvertisement { await wire.offer() }
++            return true
++        }, toSender: { context, _ in
++            if context == ResourcePacketContext.resourceProof { await wire.prove() }
++            return true
++        })
++        defer { pair.stop() }
++        await pair.sender.setResourceCallbacks(ended)
++        for _ in 0..<6 { _ = try await pair.sender.sendResource(data: payload(3_000)) }
++        try await wait { await ended.hashes.count == 6 }
++        let offered = await wire.offered, most = await wire.mostAtOnce
++        XCTAssertEqual(offered, 6)
++        XCTAssertEqual(most, 1)
++    }
++
++    /// One the far end turns down makes way for the next.
++    func testARefusedTransferMakesWay() async throws {
++        let ended = Ended()
++        let pair = try await TransferPair()
++        defer { pair.stop() }
++        await pair.sender.setResourceCallbacks(ended)
++        await pair.receiver.setResourceStrategy(.acceptNone)
++        let first = try await pair.sender.sendResource(data: payload(3_000))
++        await pair.receiver.setResourceStrategy(.acceptAll)
++        let second = try await pair.sender.sendResource(data: payload(3_000))
++        let waiting = await second.state
++        XCTAssertEqual(waiting, .queued)
++        await pair.sender.handleResourcePacket(context: ResourcePacketContext.resourceReject,
++                                               data: await first.hash ?? Data())
++        try await wait { await ended.hashes.count == 2 }
++        let state = await second.state
++        XCTAssertEqual(state, .complete)
++    }
++
++    /// The link closing ends those still waiting, and says they were never
++    /// offered, so nobody counts it as a try.
++    func testAClosedLinkEndsTheWaitingOnesAsNeverOffered() async throws {
++        let ended = Ended()
++        let pair = try await TransferPair(toReceiver: { _, _ in false })
++        defer { pair.stop() }
++        await pair.sender.setResourceCallbacks(ended)
++        for _ in 0..<3 { _ = try await pair.sender.sendResource(data: payload(3_000)) }
++        await pair.sender.close()
++        try await wait(5) { await ended.hashes.count == 3 }
++        let count = await ended.hashes.count, never = await ended.neverOffered, silent = await ended.unanswered
++        XCTAssertEqual(count, 3)
++        XCTAssertEqual(never, 2)
++        XCTAssertEqual(silent, 0)
++    }
++}
 diff --git a/Tests/ReticulumSwiftTests/ResourceWatchdogTests.swift b/Tests/ReticulumSwiftTests/ResourceWatchdogTests.swift
 new file mode 100644
 index 00000000..36387f75
@@ -34232,10 +34978,10 @@ index 00000000..0d00448e
 +#endif
 diff --git a/Tests/ReticulumSwiftTests/StampsTests.swift b/Tests/ReticulumSwiftTests/StampsTests.swift
 new file mode 100644
-index 00000000..da705d35
+index 00000000..808c0b0a
 --- /dev/null
 +++ b/Tests/ReticulumSwiftTests/StampsTests.swift
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,100 @@
 +import XCTest
 +import CryptoKit
 +@testable import ReticulumSwift
@@ -34306,6 +35052,34 @@ index 00000000..da705d35
 +        print("STAMP25 \(r.stamp.map { String(format: "%02x", $0) }.joined()) value=\(r.value) in \(Date().timeIntervalSince(t0))s")
 +        XCTAssertGreaterThanOrEqual(r.value, 25)
 +        XCTAssertEqual(r.stamp.count, Stamps.stampLength)
++    }
++
++    /// The other side names its price for a connection. One that can't be paid
++    /// in time is turned down before any work, not after 15 seconds of it on
++    /// every try, and one that can be is still paid.
++    func testAConnectionThatCostsTooMuchIsTurnedDownAtOnce() async throws {
++        for (cost, opens) in [(UInt8(40), false), (UInt8(23), false), (UInt8(6), true)] {
++            let pair = try await LinkPair()
++            let keys = pair.destination.identity!.publicKeys
++            // An announce as the path table keeps it: keys, name, random hash,
++            // signature, then app data that ends in the price.
++            let price = Data([0xC1, 0x00]) + Data(repeating: 0xAB, count: 14) + Data([0, cost])
++            let announce = keys + Data(repeating: 2, count: 10) + Data(repeating: 3, count: 10)
++                + Data(repeating: 4, count: 64) + price
++            await pair.caller.getPathTable().record(entry: PathEntry(
++                destinationHash: pair.destination.hash, publicKeys: keys, interfaceId: pair.callerSide.id,
++                hopCount: 0, randomBlob: Data(repeating: 8, count: 10), announceData: announce))
++            let heard = await pair.caller.announcedLinkCost(for: pair.destination.hash)
++            XCTAssertEqual(heard, Double(cost))
++            let began = Date()
++            do {
++                _ = try await pair.caller.initiateLink(to: pair.destination, identity: pair.callerIdentity)
++                XCTAssertTrue(opens, "cost \(cost)")
++            } catch TransportError.stampGenerationFailed {
++                XCTAssertFalse(opens, "cost \(cost)")
++            }
++            XCTAssertLessThan(Date().timeIntervalSince(began), 3, "cost \(cost)")
++        }
 +    }
 +}
 diff --git a/Tests/ReticulumSwiftTests/TCPServerInterfaceTests.swift b/Tests/ReticulumSwiftTests/TCPServerInterfaceTests.swift
@@ -34776,6 +35550,31 @@ index 00000000..8a37cd7f
 +    var lines: [String] { lock.withLock { _lines } }
 +    var count: Int { lock.withLock { _lines.count } }
 +}
+diff --git a/Tests/ReticulumSwiftTests/TransportInterfaceCallbackTests.swift b/Tests/ReticulumSwiftTests/TransportInterfaceCallbackTests.swift
+index dd6ce3fe..f7519464 100644
+--- a/Tests/ReticulumSwiftTests/TransportInterfaceCallbackTests.swift
++++ b/Tests/ReticulumSwiftTests/TransportInterfaceCallbackTests.swift
+@@ -109,4 +109,20 @@ final class TransportInterfaceCallbackTests: XCTestCase {
+         await transport.setOnInterfacePeerSpawned { _ in }
+         await transport.setOnInterfacePeerSpawned(nil)
+     }
++
++    /// Says nothing for an interface that was never there.
++    func testOnInterfaceRemovedFiresOnlyForAnInterfaceThatWasThere() async throws {
++        let transport = ReticulumTransport(pathTable: PathTable())
++        let recorder = InvocationRecorder()
++        await transport.setOnInterfaceRemoved { id in await recorder.record(id) }
++
++        await transport.removeInterface(id: "nobody")
++        let before = await recorder.count
++        XCTAssertEqual(before, 0)
++
++        try await transport.addInterface(MockInterface(id: "iface-1"))
++        await transport.removeInterface(id: "iface-1")
++        let ids = await recorder.ids
++        XCTAssertEqual(ids, ["iface-1"])
++    }
+ }
 diff --git a/Tests/ReticulumSwiftTests/TunnelSynthesisTests.swift b/Tests/ReticulumSwiftTests/TunnelSynthesisTests.swift
 new file mode 100644
 index 00000000..67f694d6
@@ -35245,10 +36044,10 @@ index 00000000..ce25e147
 +    }
 +}
 diff --git a/port-deviations.md b/port-deviations.md
-index 13452a9e..1eef696b 100644
+index 13452a9e..8ff95bb3 100644
 --- a/port-deviations.md
 +++ b/port-deviations.md
-@@ -6,6 +6,19 @@ file:line, the python reference site, and the reason.
+@@ -6,6 +6,32 @@ file:line, the python reference site, and the reason.
  
  ## Active deviations
  
@@ -35265,10 +36064,23 @@ index 13452a9e..1eef696b 100644
 +client) after a Stop or a page change. It now returns false as soon as
 +`Task.isCancelled`. Caller behavior is unchanged for uncancelled tasks.
 +
++### `ReticulumTransport.onInterfaceRemoved` (new feature)
++
++**Site:** `Sources/ReticulumSwift/Transport/ReticulumTransport.swift`, called at the
++end of `removeInterface(id:only:)`.
++
++**Python reference:** No equivalent. Apps read `RNS.Transport.interfaces`.
++
++**Reason:** the other half of `onInterfacePeerSpawned`. When one of several
++Bluetooth, Multipeer or local network peers drops, the parent stays up, so nothing
++told the app. Its Scope went on drawing that device as connected.
++
++Tests: `TransportInterfaceCallbackTests.testOnInterfaceRemovedFires*`.
++
  ### `ReticulumTransport.onInterfacePeerSpawned` / `onInterfaceConnected` (new feature)
  
  **Sites:** `Sources/ReticulumSwift/Transport/ReticulumTransport.swift` —
-@@ -108,3 +121,1110 @@ prior buggy implementation was itself an undocumented divergence
+@@ -108,3 +134,1161 @@ prior buggy implementation was itself an undocumented divergence
  (the python upstream has no path-table lookup for link DATA). This
  entry records the bug for future re-syncers and codifies the
  correct semantic so the divergence doesn't reappear.
@@ -35370,7 +36182,7 @@ index 13452a9e..1eef696b 100644
 +
 +**Sites:** `Sources/ReticulumSwift/Transport/ReticulumTransport.swift` —
 +`handlePathRequest`, step 3 ("Forward path request to other interfaces").
-+`SkywaveKit/Sources/SkywaveKit/Node/NodeService.swift` builds every
++`HailKit/Sources/HailKit/Node/NodeService.swift` builds every
 +`InterfaceConfig` with `mode: .full` (six sites), and the three spawned child
 +types — `AutoInterfacePeer`, `BLEPeerInterface`, `MPCPeerInterface` — hardcode
 +`mode: .full` too. One connection differs: `IncomingConnections` makes the
@@ -35502,13 +36314,13 @@ index 13452a9e..1eef696b 100644
 +**Caveat.** An `AutoInterface` in tunnel mode owns the socket itself and has no
 +children to fan out to. A host that installs an outbound hook must call
 +`setTransmitsDirectly(id:_:)` with `true`, or the local network stops carrying
-+announces entirely. Nothing in Skywave uses tunnel mode today.
++announces entirely. Nothing in Hail uses tunnel mode today.
 +
 +## What draining a held announce queue actually costs, and why the UV-Pro now declares a bitrate
 +
 +**Sites:** `Sources/ReticulumSwift/Transport/ReticulumTransport.swift` — the
 +queue drain in `processAnnounceRetransmissions`.
-+`SkywaveKit/Sources/SkywaveKit/Node/NodeService.swift` — the UV-Pro's
++`HailKit/Sources/HailKit/Node/NodeService.swift` — the UV-Pro's
 +`InterfaceConfig`, which now passes `bitrate: UVProInterface.onAirBitrate`.
 +
 +The two deviations above turn a dropped announce into a held one. That is the
@@ -35567,7 +36379,7 @@ index 13452a9e..1eef696b 100644
 +(`Transport.py:403-455`). A plain client does not need to: it normally runs
 +against a shared `rnsd` instance that keeps the table across *client* restarts.
 +
-+Skywave has no shared instance. The iOS process is the whole node, and iOS ends
++Hail has no shared instance. The iOS process is the whole node, and iOS ends
 +it whenever a suspended app has sat long enough — so with an in-memory table
 +every route vanished at each relaunch. A build 24 tester reported every
 +conversation reading NO ROUTE minutes after the screen slept, from a process
@@ -35705,7 +36517,7 @@ index 13452a9e..1eef696b 100644
 +  holding itself weakly and was usually deallocated first, so the socket stayed
 +  open and the client stayed in the server's list.
 +- **An optional limit on clients** (`maxClients`, nil by default so the
-+  conformance bridge is unchanged; Skywave sets 32). Python has none. A
++  conformance bridge is unchanged; Hail sets 32). Python has none. A
 +  connection past the limit is closed as it arrives.
 +- **Keepalive is set in full.** Python on macOS sets only `SO_KEEPALIVE` and
 +  the idle time; on Linux it also sets the interval, the probe count and
@@ -35723,7 +36535,7 @@ index 13452a9e..1eef696b 100644
 +  for hundreds. The refusal is silence, which is what Python does for every
 +  request it will not answer. It is checked before the handler runs.
 +- **A destination may limit its inbound links** (`Destination.maxInboundLinks`,
-+  nil by default). A link request past the limit is ignored. Skywave sets 16
++  nil by default). A link request past the limit is ignored. Hail sets 16
 +  on its page host.
 +
 +- **A link may share an `InboundTransferBudget`** (`Link.setInboundTransferBudget`,
@@ -35801,7 +36613,7 @@ index 13452a9e..1eef696b 100644
 +  pending at a time, as in Python's `server_loop`, and each accepted stream is
 +  registered with the transport before its first byte is read. Python keeps
 +  the destination's private key in a file under `storage/i2p`; here the caller
-+  supplies load and save closures, and Skywave backs them with the Keychain.
++  supplies load and save closures, and Hail backs them with the Keychain.
 +  A store that cannot be read is an error, never a reason to generate a new
 +  key, and a key that could not be stored is not used.
 +- **At most 16 accepted streams at once** (`I2PListener.maxPeers`). Python has
@@ -35926,7 +36738,7 @@ index 13452a9e..1eef696b 100644
 +- **1.5 stop bits is not offered** (pyserial accepts it; termios has no flag
 +  for it, and the reference's own config parser reads `stopbits` as an int).
 +
-+## KISS TNC interface (outside this package: `SkywaveKit/Sources/UVProInterface/KISSTNCInterface.swift`)
++## KISS TNC interface (outside this package: `HailKit/Sources/UVProInterface/KISSTNCInterface.swift`)
 +
 +Counterpart of `RNS/Interfaces/KISSInterface.py` and, when given a station
 +address, `AX25KISSInterface.py`. It is recorded here because this file is the
@@ -35979,7 +36791,7 @@ index 13452a9e..1eef696b 100644
 +
 +## Probes: a receipt its owner validates, and the responder (`rnprobe`, `respond_to_probes`)
 +
-+Added for Skywave's Probe tool, which matches `RNS/Utilities/rnprobe.py` on the
++Added for Hail's Probe tool, which matches `RNS/Utilities/rnprobe.py` on the
 +wire (16 random bytes in an ordinary SINGLE data packet; wait
 +`DEFAULT_TIMEOUT` 12 s + `first_hop_timeout`).
 +
@@ -36002,14 +36814,14 @@ index 13452a9e..1eef696b 100644
 +  probe destination sets `PROVE_ALL` (Transport.py:416). This port proves every
 +  SINGLE data packet delivered to any registered destination that holds private
 +  keys (`handleRegularData`), so `rnstransport.probe` answers by being
-+  registered, and so does every other destination Skywave registers. A Python
++  registered, and so does every other destination Hail registers. A Python
 +  node's `nomadnetwork.node` destination stays silent to a
-+  probe; Skywave's answer.
++  probe; Hail's answer.
 +- **Links are not refused.** Python calls `accepts_links(False)` on the probe
 +  destination. This port has no such switch, so a link request to it is
 +  accepted and then carries nothing.
 +- **When it is announced.** Python announces it with the other management
-+  destinations, 15 s after start and every two hours. Skywave announces it when
++  destinations, 15 s after start and every two hours. Hail announces it when
 +  it is switched on and with each of the device's own announces, and answers a
 +  path request for it at any time.
 +- **Proofs are implicit only** (the 64-byte signature), as before. Explicit
@@ -36379,3 +37191,54 @@ index 13452a9e..1eef696b 100644
 +quarter (`ExponentialBackoff.doublingLimit`), so past the first minutes the wait
 +is about a third of the outage so far or less. The five-minute cap and the 25 percent spread are as
 +before. Radios keep their own shorter delays. Tests: `ExponentialBackoffTests`.
++
++## One outgoing transfer at a time on a link
++
++This is Python's own rule: `Resource.__advertise_job` holds an advertisement
++back while the link has an outgoing resource. This library offered every
++transfer at once. Python's receiving side hands each part to every resource on
++the link, and `Resource.receive_part` puts one it has just proven back to
++"transferring", so its owner never sees it finished: a mailbox acknowledged a
++long text and then dropped it, without a word to the sender.
++
++`Link.sendResource` still returns at once. A transfer that has to wait stays
++`.queued`, where no deadline runs, and goes out when the one before it is
++proven, refused, cancelled or timed out. A split transfer keeps its turn to its
++last segment. When the link closes, those still waiting end as `.failed` with
++`Resource.neverOffered` set, and with `offerWentUnanswered` too if the transfer
++ahead of them met silence.
++
++Tests: `ResourceTurnTests`.
++
++## A link request works out its keys and link ID once
++
++`LinkRequest` derived both public keys, and from them the link ID, each time they
++were read, and the side that opened a link reads the ID for every packet. In a call
++that was about 4.5% of the processor (Night, 25 Dec 2026). They are now worked out
++when the request is made. What goes over the network is the same. Test:
++`LinkRequestTests.testTheLinkIdIsWorkedOutOnce`.
++
++## A link knows its connection as soon as it is asked for
++
++`handleLinkRequest` told a link which interface its request came in on only after
++the destination's link callback had run. It now does so before, because calls
++share the room for links that aren't up yet between the connections. What goes
++over the network is the same. Test:
++`CallAttackTests.testALinkKnowsItsConnectionFromTheStart`.
++
++## An identity keeps its public keys
++
++`Identity` worked its public keys out from the private ones on every read, and
++`hash` reads both. Comparing 10,000 path table entries with the app's own
++addresses did that tens of thousands of times: 32 of the 45 seconds of CPU of a
++start by push on an iPhone (29 December 2026), where iOS allows 48 in a minute.
++They are now stored when the identity is made, as Python does. The keys and
++hashes are the same.
++
++## A Bluetooth restore identifier only where the app may use one
++
++CoreBluetooth ends an app that makes a central with a restore identifier and
++doesn't list `bluetooth-central` under `UIBackgroundModes`. Hail for Vision Pro
++doesn't list it, so turning on Nearby there closed the app. The identifier is now
++left out unless the app declares the mode (`BluetoothRestoration`). Nothing
++changes on iPhone, iPad or Mac. Test: `BluetoothRestorationTests`.

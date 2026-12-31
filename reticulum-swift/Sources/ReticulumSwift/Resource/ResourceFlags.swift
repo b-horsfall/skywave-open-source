@@ -55,7 +55,7 @@ public struct ResourceFlags: OptionSet, Sendable {
     public static let hasMetadata = ResourceFlags(rawValue: 1 << 5)
 
     /// Bit 6: Application-defined flag, carried through segments (RNS 1.6 `app_flag`).
-    /// Nothing in Skywave sets or reads it; named so the bit is not mistaken for unused.
+    /// Nothing in Hail sets or reads it; named so the bit is not mistaken for unused.
     public static let appFlag     = ResourceFlags(rawValue: 1 << 6)
 }
 

@@ -51,6 +51,15 @@ public actor LXMRouter {
     /// when its dial went unanswered and nothing else is connected.
     public static let NEWER_ROUTE_WAIT: TimeInterval = 5
 
+    /// How long a direct message with a mailbox in reach looks for a way to its
+    /// recipient, from the first try. After that it is the mailbox's.
+    public static let DIRECT_TIME: TimeInterval = 10
+
+    /// The longest one unanswered dial may take out of that, for a recipient
+    /// near by or beside the server. A link that comes up at all takes about a
+    /// second there.
+    public static let QUICK_DIAL: TimeInterval = 5
+
     /// Floor on the wait between two delivery attempts. Python
     /// `LXMRouter.DELIVERY_RETRY_WAIT` (LXMRouter.py:34); here it is only the
     /// threshold above which a medium counts as slow in `scheduleAttempt`,
@@ -86,13 +95,25 @@ public actor LXMRouter {
     public static let MAX_OUTBOUND_AGE: TimeInterval = 86400  // 24 hours
 
     /// The age limit this router applies, `MAX_OUTBOUND_AGE` unless a caller
-    /// shortened it. Skywave patch (Hail #193): lets a debug build reach
+    /// shortened it. Hail patch (Hail #193): lets a debug build reach
     /// Not Delivered in minutes on a device instead of a day.
     private(set) var maxOutboundAge: TimeInterval = MAX_OUTBOUND_AGE
 
     /// Set the outbound age limit. Clamped to at least 30 s.
     public func setMaxOutboundAge(_ seconds: TimeInterval) {
         maxOutboundAge = max(30, seconds)
+    }
+
+    /// When a message was last sent again by hand. Its own timestamp is part
+    /// of what was signed and stays, so without this a text older than the
+    /// limit failed the moment Try Again queued it.
+    private var resentAt: [Data: Date] = [:]
+
+    /// How long a message has been trying to get out.
+    private func outboundAge(_ message: LXMessage, now: Date = Date()) -> TimeInterval {
+        let written = now.timeIntervalSince1970 - message.timestamp
+        guard let resent = resentAt[message.hash] else { return written }
+        return min(written, now.timeIntervalSince(resent))
     }
 
     // MARK: - Properties
@@ -124,10 +145,17 @@ public actor LXMRouter {
     private var carrierWaitReported: Set<Data> = []
     /// The last wait between path requests for a message with no path, by hash.
     private var pathWaits: [Data: TimeInterval] = [:]
+
+    /// Messages for the mailbox that first give their recipient a moment to
+    /// be found. See `handleOutbound(_:lookingFor:)`.
+    private var recipientLooks: Set<Data> = []
     /// Messages last reported as waiting, so leaving the wait is reported too.
     private var reportedWaiting: Set<Data> = []
     public static let WAITING_FOR_CONNECTION = "waiting for a connection"
     public static let WAITING_FOR_ROUTE = "waiting for a route"
+    public static let WAITING_FOR_MAILBOX = "waiting for a route to the mailbox"
+    /// Since when requests for the mailbox's path have gone unanswered.
+    private var mailboxSilentSince: Date?
     public static let HANDED_TO_PROPAGATION = "no direct route, handed to the propagation node"
     /// Reported when a message that was waiting is about to be tried.
     public static let ATTEMPT_STARTED = "attempt started"
@@ -169,6 +197,7 @@ public actor LXMRouter {
         linkBackoff.removeAll()
         refusedByConnection.removeAll()
         offerWaits.removeAll()
+        mailboxSilentSince = nil
         // One try over the new connection, and then the wait goes on growing:
         // a nearby link that comes and goes would otherwise restart it for good.
         for hash in directRests.keys { directRests[hash]?.until = .distantPast }
@@ -211,6 +240,9 @@ public actor LXMRouter {
         message.state = .outbound
         message.deliveryAttempts = 0
         message.nextDeliveryAttempt = nil
+        let now = Date()
+        resentAt = resentAt.filter { now.timeIntervalSince($0.value) <= maxOutboundAge }
+        resentAt[hash] = now
         pendingOutbound.append(message)
         try? await database.updateMessageState(id: hash, state: .outbound)
         notifyUpdate(message)
@@ -244,7 +276,7 @@ public actor LXMRouter {
         }
         let queued = Set(pendingOutbound.map(\.hash))
         for hash in inFlightHashes where !queued.contains(hash) {
-            var message = awaitingLinkProof[hash]?.message
+            var message = awaitingLinkProof[hash]?.message ?? returningToQueue[hash]
             if message == nil { message = try? await database.getMessage(id: hash) }
             if let message, matches(message) { hashes.append(hash) }
         }
@@ -255,8 +287,9 @@ public actor LXMRouter {
 
     /// Messages that have left the queue and may still come back to it or
     /// write their row: a delivery proof or a resource transfer is outstanding.
-    private var inFlightHashes: Set<Data> {
-        Set(awaitingLinkProof.keys).union(pendingResourceDeliveries.values).union(pendingPropagationSends)
+    var inFlightHashes: Set<Data> {
+        Set(awaitingLinkProof.keys).union(returningToQueue.keys)
+            .union(pendingResourceDeliveries.values).union(pendingPropagationSends)
     }
 
     /// Forget the oldest cancels past the bound, but never one still queued or
@@ -328,6 +361,12 @@ public actor LXMRouter {
     /// arrives meanwhile waits for the first one's answer.
     private var inboundSaves: [Data: Task<Result<Void, Error>, Never>] = [:]
 
+    /// Told what every look in a mailbox came to. See `MailboxCheck`.
+    var onMailboxCheck: (@Sendable (MailboxCheck) -> Void)?
+
+    /// The look in a mailbox that is running, or the last one.
+    var mailboxCheck = MailboxCheck()
+
     /// How many messages the last sync fetched and could not save. They were
     /// not acknowledged, so they are still in the mailbox.
     public internal(set) var lastSyncNotSaved = 0
@@ -360,7 +399,7 @@ public actor LXMRouter {
         emptiesMailbox = empties
     }
 
-    /// Skywave patch: which custom types are signals rather than messages, and
+    /// Hail patch: which custom types are signals rather than messages, and
     /// the last few seen. See LXMRouter+Signals.
     var signalPrefixes: [String] = []
     var recentSignals: [Data] = []
@@ -486,6 +525,36 @@ public actor LXMRouter {
     /// copy. Newest last. See `sendPropagated`.
     var mailboxCopies: [(hash: Data, cost: Double, nonExpanded: Bool, data: Data)] = []
 
+    /// Messages whose stamp a mailbox has refused once. The first refusal is
+    /// answered with a new stamp, the next one is final.
+    var refusedStamps: Set<Data> = []
+
+    /// How often each may have been the one refused: a mailbox closed the link
+    /// while it had more than one message to check. See `takeBackAccepted`.
+    var sharedRefusals: [Data: Int] = [:]
+
+    /// Refused for the first time before the transfer's own end was handled.
+    var refusedInFlight: Set<Data> = []
+
+    /// The link each upload in `pendingPropagationSends` went over.
+    var uploadLinks: [Data: Data] = [:]
+
+    /// A large message a mailbox acknowledged. It checks the stamp only then.
+    struct AcceptedUpload {
+        let hash: Data
+        let link: Data?
+        let at: Date
+        let refusedBefore: Bool
+        let sharedRefusals: Int
+    }
+    var acceptedUploads: [AcceptedUpload] = []
+
+    /// The last links a mailbox closed from its side.
+    var closedUploadLinks: [Data] = []
+
+    /// How long after acknowledging a message a mailbox can still refuse it.
+    static let STAMP_CHECK_WINDOW: TimeInterval = 30
+
     /// Proof of work in flight, so `shutdown` can stop it.
     private var stampTasks: [UUID: Task<(stamp: Data?, rounds: Int), Never>] = [:]
 
@@ -607,6 +676,10 @@ public actor LXMRouter {
         var nothingElseUp = false
     }
 
+    /// When a message's time to find a direct way is up, by message. See
+    /// `directTimeLeft`.
+    var directUntil: [Data: Date] = [:]
+
     /// Messages whose last try was refused by the only connection up. The next
     /// connection to come up makes them due.
     private var refusedByConnection: Set<Data> = []
@@ -659,6 +732,11 @@ public actor LXMRouter {
 
     /// Keyed by message hash. See `AwaitingLinkProof`.
     var awaitingLinkProof: [Data: AwaitingLinkProof] = [:]
+
+    /// Messages whose proof never came, on their way back to the queue. In
+    /// neither list meanwhile, a cancel would not find them and they would be
+    /// sent anyway.
+    var returningToQueue: [Data: LXMessage] = [:]
 
     /// Map outbound resource hash → message hash for delivery confirmation.
     /// When RESOURCE_PRF is received, we look up the message hash here to mark it delivered.
@@ -765,10 +843,25 @@ public actor LXMRouter {
     /// `setOutboundPropagationNode` — exposed so test harnesses can pin
     /// the stamp cost manually instead of waiting for it to be derived
     /// from the propagation node's announce app-data.
-    public func setPropagationStampCost(_ cost: Double, nonExpanded: Bool = false) {
-        propagationStampCost = cost.isFinite ? Stamps.quantizeCost(min(max(cost, 0), Stamps.costCap)) : 0
+    ///
+    /// Nil when the node's announce has not been heard. Messages for it then
+    /// wait: a stamp made for the wrong cost is refused, and one on a larger
+    /// message is refused after the upload was confirmed, which loses it.
+    public func setPropagationStampCost(_ cost: Double?, nonExpanded: Bool = false) {
+        let known = cost ?? 0
+        propagationStampCost = known.isFinite ? Stamps.quantizeCost(min(max(known, 0), Stamps.costCap)) : 0
         propagationAcceptsNonExpanded = nonExpanded
+        let waited = !propagationCostIsKnown
+        propagationCostIsKnown = cost != nil
+        guard waited, propagationCostIsKnown else { return }
+        for i in pendingOutbound.indices where pendingOutbound[i].method == .propagated && pendingOutbound[i].awaitingPath {
+            pendingOutbound[i].nextDeliveryAttempt = nil
+        }
+        kickOutbound()
     }
+
+    /// False while the selected node's cost has yet to be heard.
+    public private(set) var propagationCostIsKnown = true
 
     /// The selected node's per-message limit in bytes, from its announce. A
     /// direct message bigger than this is never handed to the node: the node
@@ -851,6 +944,15 @@ public actor LXMRouter {
             let costs = URL(fileURLWithPath: databasePath + ".stampcosts.json")
             self.stampCostsURL = costs
             self.outboundStampCosts = Self.loadStampCosts(from: costs)
+        }
+
+        // Older builds stored a failed try as `.sending`, which the queue below
+        // does not load: the message was never tried again and never failed.
+        do {
+            try await database.reopenInterruptedSends(
+                notBefore: Date().addingTimeInterval(-Self.MAX_OUTBOUND_AGE), attemptLimit: Self.MAX_DELIVERY_ATTEMPTS)
+        } catch {
+            routerLogger.warning("Failed to reopen interrupted sends: \(error)")
         }
 
         // Load pending outbound from database (restore after crash/restart)
@@ -991,6 +1093,13 @@ public actor LXMRouter {
         identityCache[destHash] = identity
     }
 
+    /// Whether a message from this person has ever been kept, which means they
+    /// have this device's keys. True when that can't be read, so that nothing
+    /// extra is sent.
+    public func hasMessage(from destinationHash: Data) async -> Bool {
+        (try? await database.hasIncomingMessage(in: destinationHash)) ?? true
+    }
+
     /// The recipient's identity, if this router knows their keys at all.
     ///
     /// Python's `Identity.recall(hash)`: our own delivery destinations first,
@@ -1023,10 +1132,13 @@ public actor LXMRouter {
     /// adds to pending queue, persists to database, and triggers processing.
     ///
     /// - Parameter message: Message to send (must have sourceIdentity)
+    /// - Parameter grace: For a message to the mailbox whose recipient has no
+    ///   path: how long to look for one first. Found in that time, the message
+    ///   goes direct. It is queued and saved at once either way.
     /// - Throws: LXMFError if packing fails
     ///
     /// Reference: Python LXMRouter.handle_outbound() lines 1627-1672
-    public func handleOutbound(_ message: inout LXMessage) async throws {
+    public func handleOutbound(_ message: inout LXMessage, lookingFor grace: TimeInterval = 0) async throws {
         // Set state to OUTBOUND
         message.state = .outbound
 
@@ -1125,6 +1237,12 @@ public actor LXMRouter {
             } else {
                 routerLogger.info("Message fits in opportunistic: \(packedPayloadSize) bytes")
             }
+        }
+
+        if grace > 0, message.method == .propagated, propagationFallback, await !hasPath(message.destinationHash) {
+            recipientLooks.insert(message.hash)
+            message.nextDeliveryAttempt = Date().addingTimeInterval(grace)
+            requestPath(message.destinationHash, automated: true)
         }
 
         // Add to pending outbound queue
@@ -1306,6 +1424,16 @@ public actor LXMRouter {
 
             // Unpack message from wire format, passing source identity if known
             var message = try LXMessage.unpackFromBytes(data, sourceIdentity: sourceIdentity)
+            // A stranger's first message carries their keys. Only a pair that
+            // hashes to the address it came from, and signed the message, is
+            // the sender's: as much proof as an announce gives.
+            if sourceIdentity == nil, let keys = message.fields?[LXMFConstants.FIELD_SENDER_KEYS] as? Data,
+               let sender = try? Identity(publicKeyBytes: keys),
+               Destination.hash(identity: sender, appName: "lxmf", aspects: ["delivery"]) == sourceHash,
+               let signed = try? LXMessage.unpackFromBytes(data, sourceIdentity: sender), signed.signatureValidated {
+                registerIdentity(sender)
+                message = signed
+            }
             let msgHashHex = message.hash.prefix(4).map { String(format: "%02x", $0) }.joined()
             let fieldsDesc = message.fields?.keys.map { String(format: "0x%02x", $0) }.joined(separator: ",") ?? "nil"
             routerLogger.info("Unpacked: hash=\(msgHashHex) contentLen=\(message.content.count) fields=[\(fieldsDesc)] sigValid=\(message.signatureValidated) unverified=\(String(describing: message.unverifiedReason))")
@@ -1405,7 +1533,16 @@ public actor LXMRouter {
             let toSave = message
             let database = self.database
             let saving = Task<Result<Void, Error>, Never> {
-                do { return .success(try await database.saveMessage(toSave)) } catch { return .failure(error) }
+                // Each try waits 5 seconds for a lock. Given up, a message from a
+                // mailbox stays there until the next look, which may be long off.
+                var tries = 1
+                while true {
+                    do { return .success(try await database.saveMessage(toSave, awaitingApp: true)) } catch {
+                        guard LXMFDatabase.isLocked(error), tries < 3 else { return .failure(error) }
+                    }
+                    tries += 1
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
             }
             inboundSaves[message.hash] = saving
             let saved = await saving.value
@@ -1448,6 +1585,37 @@ public actor LXMRouter {
             routerLogger.error("REJECTED: unpack/validation error: \(error)")
             return .rejected
         }
+    }
+
+    // MARK: - Messages the app has not had
+
+    /// Received messages saved and never handed to the app, oldest first. The
+    /// app was killed in between, after their senders were told they arrived.
+    public func messagesAwaitingApp() async -> [Data] {
+        do { return try await database.messagesAwaitingApp() } catch {
+            routerLogger.error("Could not look for messages the app has not had: \(error)")
+            return []
+        }
+    }
+
+    /// The app has taken this message, from the delegate or from
+    /// `messagesAwaitingApp`.
+    public func markHandedToApp(_ id: Data) async {
+        do { try await database.markHandedToApp(id: id) } catch {
+            routerLogger.error("Could not note that the app has a message: \(error)")
+        }
+    }
+
+    /// A stored message as it was when it arrived, its signature's verdict
+    /// included. The packed bytes alone read as unverified.
+    public func receivedMessage(_ id: Data) async -> LXMessage? {
+        guard let record = try? await database.getMessageRecord(id: id), record.incoming,
+              var message = try? record.toLXMessage() else { return nil }
+        if record.signatureVerified == true {
+            message.signatureValidated = true
+            message.unverifiedReason = nil
+        }
+        return message
     }
 
     // MARK: - Outbound Processing
@@ -1620,9 +1788,10 @@ public actor LXMRouter {
     private func mayBeDue(_ message: LXMessage) -> Bool {
         let now = Date()
         guard message.state == .outbound, message.deliveryAttempts < attemptLimit(message),
-              now.timeIntervalSince1970 - message.timestamp <= maxOutboundAge else { return true }
+              outboundAge(message, now: now) <= maxOutboundAge else { return true }
         guard carrierAvailable else { return !carrierWaitReported.contains(message.hash) }
-        return message.awaitingPath || (message.nextDeliveryAttempt ?? now) <= now
+        return message.awaitingPath || recipientLooks.contains(message.hash)
+            || (message.nextDeliveryAttempt ?? now) <= now
     }
 
     private func usesMailbox(_ hashes: [Data]) -> Bool {
@@ -1648,7 +1817,13 @@ public actor LXMRouter {
             guard !isShutdown, let before = pendingOutbound.first(where: { $0.hash == hash }) else { continue }
             if await tryDelivery(of: hash, linkFailed: &linkFailed) {
                 leaveQueue(hash)
-            } else if let after = pendingOutbound.first(where: { $0.hash == hash }),
+                continue
+            }
+            // A send that threw leaves it at `.sending`, but it is waiting.
+            if pendingOutbound.first(where: { $0.hash == hash })?.state == .sending {
+                pendingOutbound[hash: hash].state = .outbound
+            }
+            if let after = pendingOutbound.first(where: { $0.hash == hash }),
                       after.state != before.state || after.deliveryAttempts != before.deliveryAttempts {
                 // Only what moved. `saveMessage` rewrites the packed message,
                 // hundreds of kilobytes for a photo, in a write transaction on
@@ -1676,6 +1851,8 @@ public actor LXMRouter {
         }
         lastDeliveryError.removeValue(forKey: hash)
         pathWaits.removeValue(forKey: hash)
+        recipientLooks.remove(hash)
+        directUntil.removeValue(forKey: hash)
         carrierWaitReported.remove(hash)
         reportedWaiting.remove(hash)
         refusedByConnection.remove(hash)
@@ -1726,7 +1903,7 @@ public actor LXMRouter {
         }
 
         // Check if message has been pending too long (prevents crash loops from stuck messages)
-        let messageAge = Date().timeIntervalSince1970 - queued.timestamp
+        let messageAge = outboundAge(queued)
         if messageAge > maxOutboundAge {
             pendingOutbound[hash: hash].state = .failed
             let expiredMsg = pendingOutbound[hash: hash]
@@ -1836,6 +2013,19 @@ public actor LXMRouter {
             pendingOutbound[hash: hash].awaitingPath = false
             routerLogger.info("Mailbox unreachable, recipient reachable: sending \(destHex) direct")
         }
+        // Nor does a message that has been waiting go to the mailbox once the
+        // recipient turns up. A first text to a new contact waits for their
+        // announce, which brings their keys and the route together; it went to
+        // the mailbox a second later, past a phone that was open.
+        let looked = recipientLooks.remove(hash) != nil
+        if pendingOutbound[hash: hash].method == .propagated, looked || pathWaits[hash] != nil,
+           propagationFallback, mayGoDirect(pendingOutbound[hash: hash]),
+           await hasPath(pendingOutbound[hash: hash].destinationHash) {
+            pendingOutbound[hash: hash].method = .direct
+            pendingOutbound[hash: hash].tryPropagationOnFail = true
+            pendingOutbound[hash: hash].awaitingPath = false
+            routerLogger.info("The recipient turned up: sending \(destHex) direct")
+        }
         let pathTarget = pendingOutbound[hash: hash].method == .propagated
             ? outboundPropagationNode : pendingOutbound[hash: hash].destinationHash
         // A message for the mailbox can be handed over only once it can be
@@ -1851,22 +2041,44 @@ public actor LXMRouter {
             waitTarget = pendingOutbound[hash: hash].destinationHash
         } else if let pathTarget, await !hasPath(pathTarget) {
             waitTarget = pathTarget
+        } else if pendingOutbound[hash: hash].method == .propagated, !propagationCostIsKnown {
+            // The answer to a path request is the node's announce, which says
+            // what a stamp costs.
+            waitTarget = pathTarget
         }
+        let needsMailbox = pendingOutbound[hash: hash].method == .propagated && waitTarget != nil
+            && waitTarget == outboundPropagationNode
+        if pendingOutbound[hash: hash].method == .propagated, waitTarget == nil { mailboxSilentSince = nil }
         if let waitTarget, !pathlessTry {
             // The first path request has had its wait and found nothing.
             // (Build 51, 8ee1e58: a direct message goes to the mailbox.)
-            if pathWaits[hash] != nil, handToPropagation(of: hash) {
+            let left = await directTimeLeft(for: pendingOutbound[hash: hash])
+            if pathWaits[hash] != nil || left == 0, handToPropagation(of: hash) {
                 pathWaits[hash] = nil
                 return false
             }
             let wait = min(pathWaits[hash].map { $0 * 2 } ?? Self.PATH_REQUEST_WAIT, Self.MAX_PATH_REQUEST_WAIT)
             pathWaits[hash] = wait
             requestPath(waitTarget, automated: true)
-            pendingOutbound[hash: hash].nextDeliveryAttempt = Date().addingTimeInterval(wait)
+            // A message for a mailbox that can't be found goes direct once its
+            // recipient has a path, so look for them as well.
+            let recipient = pendingOutbound[hash: hash].destinationHash
+            if pendingOutbound[hash: hash].method == .propagated, waitTarget != recipient, await !hasPath(recipient) {
+                requestPath(recipient, automated: true)
+            }
+            let pause = await min(wait, routeWait(within: left) ?? wait)
+            pendingOutbound[hash: hash].nextDeliveryAttempt = Date().addingTimeInterval(pause)
             pendingOutbound[hash: hash].awaitingPath = true
             reportedWaiting.insert(hash)
+            // Named only once the mailbox has had time to answer.
+            var reason = Self.WAITING_FOR_ROUTE
+            if needsMailbox {
+                let since = mailboxSilentSince ?? Date()
+                mailboxSilentSince = since
+                if Date().timeIntervalSince(since) >= Self.PATH_REQUEST_WAIT { reason = Self.WAITING_FOR_MAILBOX }
+            }
             notifyDeferred(pendingOutbound[hash: hash], attempt: pendingOutbound[hash: hash].deliveryAttempts,
-                           retryIn: wait, reason: Self.WAITING_FOR_ROUTE)
+                           retryIn: pause, reason: reason)
             return false
         }
         pathWaits[hash] = nil
@@ -1936,11 +2148,13 @@ public actor LXMRouter {
                     // never reached it. So this can delay an attempt but can
                     // never fail a message.
                     pendingOutbound[hash: hash].deliveryAttempts -= 1
-                    pendingOutbound[hash: hash].nextDeliveryAttempt =
-                        Date().addingTimeInterval(Self.PATH_REQUEST_WAIT)
+                    let left = await directTimeLeft(for: pendingOutbound[hash: hash])
+                    if left == 0, handToPropagation(of: hash, afterFailure: true) { return false }
+                    let pause = await routeWait(within: left) ?? Self.PATH_REQUEST_WAIT
+                    pendingOutbound[hash: hash].nextDeliveryAttempt = Date().addingTimeInterval(pause)
                     notifyDeferred(pendingOutbound[hash: hash],
                                    attempt: pendingOutbound[hash: hash].deliveryAttempts,
-                                   retryIn: Self.PATH_REQUEST_WAIT,
+                                   retryIn: pause,
                                    reason: linkFailed
                                        ? "link to this peer already failed on this pass"
                                        : "link to this peer failed moments ago")
@@ -2182,6 +2396,8 @@ public actor LXMRouter {
                         // `.sent` state for small-packet successes,
                         // causing duplicate-propagation on restart.
                         mailboxCopies.removeAll { $0.hash == hash }
+                        refusedStamps.remove(hash)
+                        sharedRefusals[hash] = nil
                         if !isCancelled(hash) { try? await database.markInMailbox(id: hash) }
                     }
                 } else {
@@ -2215,6 +2431,9 @@ public actor LXMRouter {
                 } else {
                     unansweredRoutes[peer] = nil
                 }
+            } else if unansweredRoutes[peer] != nil,
+                      let short = await routeWait(within: directTimeLeft(for: pendingOutbound[hash: hash])) {
+                wait = short
             }
             // Siblings queued to this peer are held off for the same time,
             // so a backlog is not a dial every few seconds.
@@ -2250,10 +2469,15 @@ public actor LXMRouter {
                 // connection there is refusing, and counts as it always did.
                 let peer = pendingOutbound[hash: hash].destinationHash
                 let before = staleRouteWaits[peer]
-                let wait = min(before.map { $0 * 2 } ?? Self.PATH_REQUEST_WAIT, Self.MAX_PATH_REQUEST_WAIT)
+                var wait = min(before.map { $0 * 2 } ?? Self.PATH_REQUEST_WAIT, Self.MAX_PATH_REQUEST_WAIT)
                 staleRouteWaits[peer] = wait
                 pendingOutbound[hash: hash].deliveryAttempts -= 1
                 if before != nil, handToPropagation(of: hash, afterFailure: true) { return false }
+                if let short = await routeWait(within: directTimeLeft(for: pendingOutbound[hash: hash])) {
+                    // The end of this wait is the mailbox, not another one.
+                    wait = short
+                    unansweredRoutes[peer] = UnansweredRoutes()
+                }
                 if before == nil { linkBackoff[peer] = nil }
                 pendingOutbound[hash: hash].nextDeliveryAttempt = Date().addingTimeInterval(wait)
                 pendingOutbound[hash: hash].awaitingPath = before == nil
@@ -2570,7 +2794,8 @@ public actor LXMRouter {
     ///   - resourceState: Terminal `ResourceState` reported by reticulum-swift.
     ///   - unanswered: The recipient never asked for a part and never refused.
     public func handleOutboundResourceFailed(
-        resourceHash: Data, resourceState: ResourceState, link: Link? = nil, unanswered: Bool = false
+        resourceHash: Data, resourceState: ResourceState, link: Link? = nil, unanswered: Bool = false,
+        neverOffered: Bool = false
     ) async {
         let resHex = resourceHash.prefix(8).map { String(format: "%02x", $0) }.joined()
         let wasPropagation = pendingPropagationResources.remove(resourceHash) != nil
@@ -2875,6 +3100,13 @@ public actor LXMRouter {
                     notifyDeferred(msg, attempt: msg.deliveryAttempts, retryIn: wait, reason: Self.WAITING_FOR_ANSWER)
                 }
                 routerLogger.info("\(msgHex, privacy: .public) offered, no answer; next offer in \(Int(wait))s")
+            } else if neverOffered {
+                // The link closed on the transfer ahead of it. Nobody was
+                // asked to take this one, so it is not an attempt.
+                msg.deliveryAttempts = max(0, msg.deliveryAttempts - 1)
+                try? await database.updateDeliveryAttempts(id: messageHash, attempts: msg.deliveryAttempts)
+                pendingOutbound.append(msg)
+                routerLogger.info("\(msgHex, privacy: .public) was still waiting for the link; queued again")
             } else {
                 pendingOutbound.append(msg)
                 routerLogger.info("\(msgHex, privacy: .public) re-enqueued for retry (attempts so far: \(msg.deliveryAttempts), next attempt in \(Int(Self.PATH_REQUEST_WAIT))s)")
@@ -2909,16 +3141,29 @@ public actor LXMRouter {
         let hashHex = messageHash.prefix(8).map { String(format: "%02x", $0) }.joined()
         routerLogger.info("Propagation upload accepted for message \(hashHex, privacy: .public)")
 
-        // Drain `pendingPropagationSends` so an `ERROR_INVALID_STAMP`
-        // signal arriving AFTER acceptance can't pop this hash and
-        // mis-attribute a later send. Mirrors python's implicit cleanup
-        // via `link.for_lxmessage` going out of scope once the link
-        // is torn down post-acceptance. Also clear any stale rejection
-        // entry — rejection-after-acceptance is impossible per protocol
-        // but the cleanup keeps the set bounded.
+        // No longer in flight, but not safe yet: a mailbox acknowledges a
+        // large message when its bytes are in and checks the stamp after, so
+        // a refusal can still follow. `acceptedUploads` keeps it findable.
         pendingPropagationSends.removeAll { $0 == messageHash }
-        pendingPropagationRejections.remove(messageHash)
+        let link = uploadLinks.removeValue(forKey: messageHash)
         mailboxCopies.removeAll { $0.hash == messageHash }
+        // Refused for good, and stored and reported so, before this was handled.
+        if pendingPropagationRejections.remove(messageHash) != nil { return }
+        if refusedInFlight.remove(messageHash) != nil {
+            await sendToMailboxAgain(messageHash)
+            return
+        }
+        let oldest = Date().addingTimeInterval(-Self.STAMP_CHECK_WINDOW)
+        acceptedUploads.removeAll { $0.at < oldest || $0.hash == messageHash }
+        acceptedUploads.append(AcceptedUpload(
+            hash: messageHash, link: link, at: Date(),
+            refusedBefore: refusedStamps.remove(messageHash) != nil,
+            sharedRefusals: sharedRefusals.removeValue(forKey: messageHash) ?? 0))
+        // Its answer to this one, handled before the acknowledgement was.
+        if let link, closedUploadLinks.contains(link) {
+            _ = await takeBackAccepted(over: link)
+            return
+        }
 
         // Update database state to sent (NOT delivered — see comment on
         // handleResourceTransferComplete + python LXMessage.py:568-578).
@@ -3024,10 +3269,71 @@ public actor LXMRouter {
             || (route.hopCount <= 1 && !failed.nothingElseUp)
     }
 
-    /// Whether a direct message that finds no way may go to the mailbox.
+    /// What is left of a message's time to find a direct way, starting the
+    /// clock at the first call. Nil for one that has no such limit: it may not
+    /// use the mailbox, or the mailbox is out of reach and would only be a
+    /// second thing to wait for.
+    ///
+    /// A text to someone who had just closed Hail spent 116 s on routes that
+    /// were dead: 12 s on the nearby one, then 102 s on one of 16 hops.
+    func directTimeLeft(for message: LXMessage) async -> TimeInterval? {
+        guard mayUseMailbox(message), fitsMailbox(message), await mailboxInReach(),
+              await recipientIdentity(for: message.destinationHash) != nil else { return nil }
+        if let until = directUntil[message.hash] { return max(0, until.timeIntervalSinceNow) }
+        let time = Self.DIRECT_TIME + (await slowAnswerTime())
+        directUntil[message.hash] = Date().addingTimeInterval(time)
+        return time
+    }
+
+    /// How long to wait for another route, out of the time that is left.
+    func routeWait(within left: TimeInterval?) async -> TimeInterval? {
+        guard let left else { return nil }
+        return min(left, Self.NEWER_ROUTE_WAIT + (await slowAnswerTime()))
+    }
+
+    /// The extra time an answer needs over the slowest radio connected, at most
+    /// what makes `PATH_REQUEST_WAIT` of a wait. Zero without a radio.
+    ///
+    /// The time of one full packet, 500 bytes. A route request and the announce
+    /// that answers it are about 300 together. It was two, which took a text for
+    /// somebody who had closed Hail 17 s to reach the mailbox instead of 10.
+    private func slowAnswerTime() async -> TimeInterval {
+        guard let lowest = await transport?.lowestInterfaceBitrate(), lowest <= Self.RADIO_BITRATE else { return 0 }
+        return min(Self.PATH_REQUEST_WAIT - Self.NEWER_ROUTE_WAIT, 500 * 8 / lowest)
+    }
+
+    /// First hops at or below this many bits per second are radios.
+    public static let RADIO_BITRATE: Double = 50_000
+
+    /// How long a dial for this message may go unanswered: `budget`, or less
+    /// when the mailbox can take the message and the first hop is no radio.
+    func dialTime(for message: LXMessage, hops: Int, budget: TimeInterval) async -> TimeInterval {
+        guard let left = await directTimeLeft(for: message) else { return budget }
+        if let bitrate = await transport?.firstHopBitrate(for: message.destinationHash),
+           bitrate > 0, bitrate <= Self.RADIO_BITRATE { return budget }
+        // A first dial to someone far away may use all of it.
+        let far = hops > 2 && staleRouteWaits[message.destinationHash] == nil
+        return min(budget, max(far ? left : min(left, Self.QUICK_DIAL), 3))
+    }
+
+    /// Whether the mailbox has a route over a connection that is up.
+    private func mailboxInReach() async -> Bool {
+        guard let node = outboundPropagationNode,
+              let route = await pathTable?.lookup(destinationHash: node) else { return false }
+        return await transport?.getInterface(id: route.interfaceId)?.state == .connected
+    }
+
+    /// Whether the mailbox takes a message of this size.
+    private func fitsMailbox(_ message: LXMessage) -> Bool {
+        guard let limit = propagationPerMessageLimit, let size = message.packed?.count else { return true }
+        return size <= limit
+    }
+
+    /// Whether a direct message that finds no way may go to the mailbox. Not
+    /// the next position of a location share: see `isPositionUpdate`.
     private func mayUseMailbox(_ message: LXMessage) -> Bool {
         (message.tryPropagationOnFail || propagationFallback) && message.method == .direct
-            && outboundPropagationNode != nil
+            && outboundPropagationNode != nil && !message.isPositionUpdate
     }
 
     /// Whether a send failed on this device, before anything went out.
@@ -3050,16 +3356,13 @@ public actor LXMRouter {
         guard mayUseMailbox(pendingOutbound[hash: hash]) else { return false }
         // Too big for the node: it stays direct ("live only") and keeps
         // waiting for a route instead of being refused by the mailbox.
-        if let limit = propagationPerMessageLimit,
-           let size = pendingOutbound[hash: hash].packed?.count, size > limit {
-            return false
-        }
+        guard fitsMailbox(pendingOutbound[hash: hash]) else { return false }
         pendingOutbound[hash: hash].method = .propagated
         if afterFailure {
             let wait = min(directRests[hash].map { $0.wait * 2 } ?? Self.PATH_REQUEST_WAIT, Self.MAX_PATH_REQUEST_WAIT)
             directRests[hash] = (wait, Date().addingTimeInterval(wait))
         }
-        // Persist the switch too (Skywave patch, Hail #183): the later writes
+        // Persist the switch too (Hail patch, Hail #183): the later writes
         // are state-only, so without this the row kept `direct` and a relaunch
         // read a mailbox send as a direct one still waiting.
         Task.detached { [database] in
@@ -3165,7 +3468,10 @@ public actor LXMRouter {
         // A cancelled message's row is the app's to delete; never write it back.
         // Awaited here, each one checked just before its write, so a cancel and
         // the app's delete that land meanwhile cannot be undone by a late upsert.
-        for message in messages where !isCancelled(message.hash) {
+        for var message in messages where !isCancelled(message.hash) {
+            // Stored as `.sending` it would be lost to a relaunch, which loads
+            // only what is `.outbound`.
+            if message.state == .sending { message.state = .outbound }
             try? await database.saveMessage(message)
         }
     }
@@ -3183,6 +3489,7 @@ public actor LXMRouter {
     func shouldAttemptDelivery(_ message: LXMessage) async -> Bool {
         guard let nextAttempt = message.nextDeliveryAttempt else { return true }
         if Date() >= nextAttempt { return true }
+        if recipientLooks.contains(message.hash) { return await hasPath(message.destinationHash) }
         guard message.awaitingPath else { return false }
         // Mailbox-bound and still without the recipient's keys: what it waits
         // for is the recipient's announce, not a path to the node it already has.
@@ -3196,6 +3503,8 @@ public actor LXMRouter {
            await !hasPath(node), await hasPath(message.destinationHash) {
             return true
         }
+        // The cost ends this wait, not the path (`setPropagationStampCost`).
+        if message.method == .propagated, !propagationCostIsKnown { return false }
         let target = message.method == .propagated
             ? (outboundPropagationNode ?? message.destinationHash)
             : message.destinationHash
@@ -3223,7 +3532,7 @@ public struct PhysicalStats: Sendable {
     public var receivingInterface: String?
 
     /// Hops the delivering packet took, Reticulum's way: 1 is a neighbour.
-    /// Skywave patch.
+    /// Hail patch.
     public var hops: Int?
 
     public init(rssi: Double? = nil, snr: Double? = nil, q: Double? = nil,

@@ -268,6 +268,26 @@ final class WaitingWithoutAttemptsTests: XCTestCase {
         XCTAssertFalse(unknown)
     }
 
+    func testAnOldMessageSentAgainIsTriedAndNotFailedForItsAge() async throws {
+        let (router, _, _, reports) = try await makeRouter(carrier: false)
+        var old = message("see you Saturday", age: LXMRouter.MAX_OUTBOUND_AGE * 3)
+        try await router.handleOutbound(&old)
+        await passes(1, on: router)
+        await settle()
+        var failed = await reports.failed
+        XCTAssertEqual(failed, [old.hash])
+
+        let again = await router.resend(old.hash, method: .direct)
+        XCTAssertTrue(again)
+        await passes(3, on: router)
+        await settle()
+        let pending = await router.pendingOutbound
+        XCTAssertEqual(pending.map(\.hash), [old.hash], "Try Again gives it a new day to get out")
+        XCTAssertEqual(pending.first?.timestamp, old.timestamp)
+        failed = await reports.failed
+        XCTAssertEqual(failed, [old.hash], "Not failed a second time")
+    }
+
     // MARK: Review fixes
 
     func testACancelledMessageIsNeverSent() async throws {
@@ -574,6 +594,162 @@ final class WaitingWithoutAttemptsTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTAssertEqual(method, .direct, "Sent to the recipient, not held for the mailbox")
+    }
+
+    /// Written to somebody whose route is gone: saved at once, direct if they
+    /// answer within the grace, and the mailbox's after it.
+    func testAMailboxMessageLooksForItsRecipientFirst() async throws {
+        let (router, transport, wire, _) = try await makeRouter()
+        await router.setPropagationFallback(true)
+        let mailbox = Identity()
+        let node = Destination.hash(identity: mailbox, appName: "lxmf", aspects: ["propagation"])
+        await transport.getPathTable().record(entry: PathEntry(
+            destinationHash: node, publicKeys: mailbox.publicKeys, interfaceId: "wire", hopCount: 1,
+            randomBlob: Data((0..<10).map { _ in UInt8.random(in: 0...255) })))
+        await router.setPropagationStampCost(1)
+        await router.setOutboundPropagationNode(node)
+        await router.registerIdentity(peer)
+
+        var late = message("nobody there", method: .propagated)
+        try await router.handleOutbound(&late, lookingFor: 0.4)
+        let saved = try await router.database.getMessage(id: late.hash)
+        XCTAssertNotNil(saved, "Saved before the look, not after it")
+        await router.processOutbound()
+        var attempts = await router.pendingOutbound.first?.deliveryAttempts
+        XCTAssertEqual(attempts, 0, "Still looking")
+        await settle()
+        let asked = await wire.sent.contains { $0.range(of: address) != nil }
+        XCTAssertTrue(asked, "Asks for the recipient")
+        for _ in 0..<150 {
+            attempts = await router.pendingOutbound.first?.deliveryAttempts
+            if attempts == 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(attempts, 1, "Tried when the look is over")
+        let method = await router.pendingOutbound.first?.method
+        XCTAssertEqual(method, .propagated)
+        await router.shutdown()
+    }
+
+    func testARecipientFoundInTimeGetsAMailboxMessageDirect() async throws {
+        let (router, transport, _, _) = try await makeRouter()
+        await router.setPropagationFallback(true)
+        let mailbox = Identity()
+        let node = Destination.hash(identity: mailbox, appName: "lxmf", aspects: ["propagation"])
+        await transport.getPathTable().record(entry: PathEntry(
+            destinationHash: node, publicKeys: mailbox.publicKeys, interfaceId: "wire", hopCount: 1,
+            randomBlob: Data((0..<10).map { _ in UInt8.random(in: 0...255) })))
+        await router.setPropagationStampCost(1)
+        await router.setOutboundPropagationNode(node)
+        await router.registerIdentity(peer)
+        var found = message("there after all", method: .propagated)
+        try await router.handleOutbound(&found, lookingFor: 60)
+        await pathAppears(on: transport)
+        let pass = Task { await router.processOutbound() }
+        defer { pass.cancel() }
+        var method: LXDeliveryMethod?
+        for _ in 0..<100 {
+            method = await router.pendingOutbound.first?.method
+            if method == .direct { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(method, .direct, "Goes to them as soon as they are found")
+        await router.shutdown()
+    }
+
+    /// With the mailbox's price unheard there is no stamp to make, so the
+    /// message waits for it and leaves when it is known.
+    func testAMailboxMessageWaitsUntilItsStampCostIsKnown() async throws {
+        let (router, transport, wire, reports) = try await makeRouter()
+        let mailbox = Identity()
+        let node = Destination.hash(identity: mailbox, appName: "lxmf", aspects: ["propagation"])
+        await transport.getPathTable().record(entry: PathEntry(
+            destinationHash: node, publicKeys: mailbox.publicKeys, interfaceId: "wire", hopCount: 1,
+            randomBlob: Data((0..<10).map { _ in UInt8.random(in: 0...255) })))
+        await router.setPropagationStampCost(nil)
+        await router.setOutboundPropagationNode(node)
+        await router.registerIdentity(peer)
+        var mail = message("via the mailbox", method: .propagated)
+        try await router.handleOutbound(&mail)
+        await passes(2, on: router)
+        await router.processOutbound()
+        await settle()
+        var attempts = await router.pendingOutbound.first?.deliveryAttempts
+        XCTAssertEqual(attempts, 0)
+        let asked = await wire.sent.filter { $0.range(of: node) != nil }.count
+        XCTAssertGreaterThan(asked, 0, "Asks for the announce that says the cost")
+        let waits = await reports.deferrals.filter { $0.reason == LXMRouter.WAITING_FOR_ROUTE }.map(\.retryIn)
+        XCTAssertEqual(waits, [15, 30], "The path it has does not end the wait")
+
+        await router.setPropagationStampCost(1)
+        for _ in 0..<100 {
+            attempts = await router.pendingOutbound.first?.deliveryAttempts
+            if attempts == 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(attempts, 1, "Leaves at once")
+        await router.shutdown()
+    }
+
+    /// And it asks for that route: with the mailbox gone, two people on the
+    /// same server otherwise never find each other again.
+    func testAMailboxMessageLooksForItsRecipientWhileTheMailboxCannotBeFound() async throws {
+        let (router, transport, wire, _) = try await makeRouter()
+        let node = Data(repeating: 0x4E, count: 16)
+        await router.setOutboundPropagationNode(node)
+        await router.registerIdentity(peer)          // keys known, no path to them
+        var mail = message("via the mailbox", method: .propagated)
+        try await router.handleOutbound(&mail)
+        await passes(1, on: router)
+        await settle()
+        var sent = await wire.sent
+        XCTAssertTrue(sent.contains { $0.range(of: node) != nil }, "Asks for the mailbox")
+        XCTAssertTrue(sent.contains { $0.range(of: address) != nil }, "Asks for the recipient too")
+
+        // Their answer makes the message due, long before its wait is over.
+        await pathAppears(on: transport)
+        let pass = Task { await router.processOutbound() }
+        defer { pass.cancel() }
+        var method: LXDeliveryMethod?
+        for _ in 0..<100 {
+            method = await router.pendingOutbound.first?.method
+            if method == .direct { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(method, .direct)
+        sent = await wire.sent
+        XCTAssertLessThanOrEqual(sent.filter { $0.count < 60 && $0.range(of: address) != nil }.count, 1, "Asked for them once")
+    }
+
+    /// A first text to somebody new waits for their announce. It brings the
+    /// keys the mailbox needs, and also a route to a phone that is open now.
+    func testAFirstTextGoesDirectWhenTheRecipientTurnsUp() async throws {
+        for automatic in [true, false] {
+            let (router, transport, _, _) = try await makeRouter()
+            let mailbox = Identity()
+            let node = Destination.hash(identity: mailbox, appName: "lxmf", aspects: ["propagation"])
+            await transport.getPathTable().record(entry: PathEntry(
+                destinationHash: node, publicKeys: mailbox.publicKeys, interfaceId: "wire", hopCount: 1,
+                randomBlob: Data((0..<10).map { _ in UInt8.random(in: 0...255) })))
+            await router.setOutboundPropagationNode(node)
+            await router.setPropagationFallback(automatic)
+            var first = message("nice to meet you", method: .propagated)
+            try await router.handleOutbound(&first)
+            await passes(1, on: router)              // no keys: waits for their announce
+            var waiting = await router.pendingOutbound.first
+            XCTAssertEqual(waiting?.awaitingPath, true)
+
+            await pathAppears(on: transport)
+            let pass = Task { await router.processOutbound() }
+            defer { pass.cancel() }
+            for _ in 0..<100 {
+                waiting = await router.pendingOutbound.first
+                if (waiting?.deliveryAttempts ?? 0) > 0 { break }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertEqual(waiting?.method, automatic ? .direct : .propagated,
+                           "Mailbox only, as set in Settings, still means the mailbox")
+        }
     }
 
     /// And not when the mailbox is reachable: the person chose the mailbox.

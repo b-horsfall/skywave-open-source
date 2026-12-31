@@ -59,7 +59,7 @@ final class LXMFResourceHandler: ResourceCallbacks, @unchecked Sendable {
         //
         // A resource has no single packet to read an interface off, so the
         // link it ran over stands in: every part arrived on the interface the
-        // link is attached to. Skywave patch; before it, every photo arrived
+        // link is attached to. Hail patch; before it, every photo arrived
         // with no interface at all.
         let interface: String?
         if let link = await resource.link {
@@ -364,6 +364,13 @@ extension LXMRouter {
         scheduleStampCostSave()
     }
 
+    /// Take in costs another identity on this device has heard. The newer
+    /// reading of each wins.
+    public func adoptStampCosts(_ costs: [Data: (Date, Double)]) {
+        outboundStampCosts = Self.trimmedStampCosts(outboundStampCosts.merging(costs) { $0.0 >= $1.0 ? $0 : $1 })
+        scheduleStampCostSave()
+    }
+
     /// Parse a peer's required stamp cost out of its announce.
     ///
     /// Python: `LXMF.stamp_cost_from_app_data` (LXMF.py:174-185). Two announce
@@ -377,7 +384,7 @@ extension LXMRouter {
     ///    and reading one out of it would be reading a name as a number.
     ///
     /// This returned nil unconditionally with a TODO, so a peer demanding a
-    /// stamp was indistinguishable from one that does not — and Skywave's
+    /// stamp was indistinguishable from one that does not — and Hail's
     /// messages to it would be dropped on arrival with nothing on this side
     /// explaining why.
     func parseStampCostFromAppData(_ appData: Data) -> Double? {
@@ -394,7 +401,7 @@ extension LXMRouter {
         //
         // Python calls `stamp_cost_from_app_data` only for delivery announces
         // and validates propagation ones separately through
-        // `pn_announce_data_is_valid`. Skywave's announce pump has no aspect to
+        // `pn_announce_data_is_valid`. Hail's announce pump has no aspect to
         // filter on — it calls `cacheStampCost` for every announce it hears —
         // so the shape has to be refused here instead.
         //

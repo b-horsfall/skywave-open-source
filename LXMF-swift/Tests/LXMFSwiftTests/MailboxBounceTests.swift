@@ -138,6 +138,24 @@ final class MailboxBounceTests: XCTestCase {
         return await check()
     }
 
+    /// #387: named after it has had 15 s to answer, and not before.
+    func testASilentMailboxIsNamedAfterItsWait() async throws {
+        let (router, _, _, reports, _) = try await makeRouter(dead: true)
+        let named = await eventually(70) {
+            await reports.deferrals.contains { $0.reason == LXMRouter.WAITING_FOR_MAILBOX }
+        }
+        XCTAssertTrue(named)
+        let said = await reports.deferrals
+        let handed = said.first { $0.reason == LXMRouter.HANDED_TO_PROPAGATION }?.at ?? 0
+        let at = said.first { $0.reason == LXMRouter.WAITING_FOR_MAILBOX }?.at ?? 0
+        XCTAssertGreaterThanOrEqual(at - handed, LXMRouter.PATH_REQUEST_WAIT - 1)
+        await router.connectionCameUp()
+        await router.processOutbound()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let last = await reports.deferrals.last?.reason
+        XCTAssertNotEqual(last, LXMRouter.WAITING_FOR_MAILBOX, "A new connection: it may answer over that")
+    }
+
     func testItGoesToTheMailboxAsSoonAsThatHasAPath() async throws {
         let (router, transport, hash) = try await resting()
         await announce(node, mailbox, over: "second", on: transport)

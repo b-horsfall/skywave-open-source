@@ -11,7 +11,7 @@
 //  Switching relaying on and off, and the tally it keeps.
 //
 //  The forwarding itself is covered elsewhere; what is new here is that
-//  anything ever *enables* it. Skywave shipped nine builds with
+//  anything ever *enables* it. Hail shipped nine builds with
 //  `transportEnabled` declared, defaulted false, and assigned by nothing.
 //
 

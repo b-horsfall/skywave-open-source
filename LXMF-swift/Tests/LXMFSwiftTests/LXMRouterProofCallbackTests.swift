@@ -1100,6 +1100,7 @@ final class LXMRouterProofCallbackTests: XCTestCase {
         await router.testAppendPendingOutbound(msg)
         await router.testAppendPendingPropagationSends(msg.hash)
 
+        await router.testMarkStampRefusedOnce(msg.hash)      // the first refusal is retried
         let recorder = await MainActor.run { FailureRecorder() }
         await router.setDelegate(recorder)
 
@@ -1148,6 +1149,199 @@ final class LXMRouterProofCallbackTests: XCTestCase {
         }
     }
 
+    /// The first refusal: the cost may be out of date, so the message stays
+    /// queued, its stamped copy is dropped, and nobody is told it failed.
+    func testTheFirstRefusedStampIsMadeAgain() async throws {
+        let router = try await makeRouter()
+        var msg = LXMessage(
+            destinationHash: Data(repeating: 0x33, count: 16), sourceIdentity: Identity(),
+            content: Data("stamped too low".utf8), title: Data(), fields: nil, desiredMethod: .propagated)
+        _ = try msg.pack()
+        try await router.testSaveMessage(msg)
+        await router.testAppendPendingOutbound(msg)
+        await router.testAppendPendingPropagationSends(msg.hash)
+        await router.testKeepMailboxCopy(of: msg.hash)
+        let recorder = await MainActor.run { FailureRecorder() }
+        await router.setDelegate(recorder)
+
+        await router.handlePropagationSignalingPacket(
+            packLXMF(.array([.uint(UInt64(PropagationConstants.ERROR_INVALID_STAMP))])))
+
+        let state = await router.testPendingOutboundState(forHash: msg.hash)
+        XCTAssertEqual(state, .outbound)
+        let copies = await router.mailboxCopies.count
+        XCTAssertEqual(copies, 0, "The refused stamp is not sent again")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let stored = try await router.testGetMessage(id: msg.hash)?.state
+        XCTAssertNotEqual(stored, .rejected)
+        let failures = await MainActor.run { recorder.failures.count }
+        XCTAssertEqual(failures, 0)
+    }
+
+    // MARK: - Refused after it was acknowledged
+
+    // A stock mailbox acknowledges a large message once its bytes are in and
+    // checks the stamp after that, so its refusal is the later of the two.
+
+    private func refusal() -> Data {
+        packLXMF(.array([.uint(UInt64(PropagationConstants.ERROR_INVALID_STAMP))]))
+    }
+
+    /// A stored large message on its way to the mailbox over `link`.
+    private func upload(_ text: String, over link: Data, on router: LXMRouter) async throws -> Data {
+        var message = LXMessage(
+            destinationHash: Data(repeating: 0x44, count: 16), sourceIdentity: Identity(),
+            content: Data(text.utf8), title: Data(), fields: nil, desiredMethod: .propagated)
+        _ = try message.pack()
+        message.state = .outbound
+        try await router.testSaveMessage(message)
+        await router.testUpload(message.hash, over: link)
+        return message.hash
+    }
+
+    func testAMessageRefusedAfterItWasAcknowledgedIsSentAgain() async throws {
+        let router = try await makeRouter()
+        let recorder = await MainActor.run { FailureRecorder() }
+        await router.setDelegate(recorder)
+        let link = Data(repeating: 1, count: 16)
+        let hash = try await upload("large", over: link, on: router)
+
+        await router.handlePropagationAccepted(messageHash: hash)
+        await router.handlePropagationSignalingPacket(refusal(), link: link)
+        var stored = try await router.testGetMessage(id: hash)?.state
+        XCTAssertEqual(stored, .outbound, "It reads In Mailbox and is nowhere")
+        let queued = await router.testPendingOutboundState(forHash: hash)
+        XCTAssertEqual(queued, .outbound)
+
+        // The new stamp is refused too: that is final, and is said once.
+        await router.testUpload(hash, over: link)
+        await router.handlePropagationAccepted(messageHash: hash)
+        await router.handlePropagationSignalingPacket(refusal(), link: link)
+        stored = try await router.testGetMessage(id: hash)?.state
+        XCTAssertEqual(stored, .rejected)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let failures = await MainActor.run { recorder.failures.map(\.hash) }
+        XCTAssertEqual(failures, [hash])
+    }
+
+    /// The same two, handled the other way round.
+    func testARefusalHandledBeforeTheAcknowledgementStands() async throws {
+        let router = try await makeRouter()
+        let link = Data(repeating: 1, count: 16)
+        let hash = try await upload("large", over: link, on: router)
+
+        await router.handlePropagationSignalingPacket(refusal(), link: link)
+        await router.handlePropagationAccepted(messageHash: hash)
+        var stored = try await router.testGetMessage(id: hash)?.state
+        XCTAssertEqual(stored, .outbound)
+        let queued = await router.testPendingOutboundState(forHash: hash)
+        XCTAssertEqual(queued, .outbound)
+
+        await router.testUpload(hash, over: link)
+        await router.handlePropagationSignalingPacket(refusal(), link: link)
+        await router.handlePropagationAccepted(messageHash: hash)
+        stored = try await router.testGetMessage(id: hash)?.state
+        XCTAssertEqual(stored, .rejected)
+    }
+
+    /// The mailbox closes the link as it refuses, so a second message it had
+    /// acknowledged and not yet checked is not in it either.
+    func testEveryUncheckedMessageOnARefusedLinkIsSentAgain() async throws {
+        let router = try await makeRouter()
+        let link = Data(repeating: 1, count: 16)
+        let first = try await upload("first", over: link, on: router)
+        let second = try await upload("second", over: link, on: router)
+        await router.handlePropagationAccepted(messageHash: first)
+        await router.handlePropagationAccepted(messageHash: second)
+        await router.handlePropagationSignalingPacket(refusal(), link: link)
+        for hash in [first, second] {
+            let stored = try await router.testGetMessage(id: hash)?.state
+            XCTAssertEqual(stored, .outbound)
+        }
+    }
+
+    /// One kept, one refused every time, both acknowledged on the same link.
+    /// The kept one must not be given up in the other's place, and the refused
+    /// one must not go round for ever.
+    func testARefusalAmongSeveralIsNotPinnedOnTheOldest() async throws {
+        let router = try await makeRouter()
+        let recorder = await MainActor.run { FailureRecorder() }
+        await router.setDelegate(recorder)
+        let first = Data(repeating: 1, count: 16)
+        let kept = try await upload("kept", over: first, on: router)
+        let bad = try await upload("bad", over: first, on: router)
+        await router.testMarkStampRefusedOnce(kept)
+
+        for round in UInt8(1)...3 {
+            let link = Data(repeating: round, count: 16)
+            for hash in [kept, bad] {
+                if round > 1 { await router.testUpload(hash, over: link) }
+                await router.handlePropagationAccepted(messageHash: hash)
+            }
+            await router.mailboxClosedLink(link)
+            let states = try await [kept, bad].storedStates(on: router)
+            XCTAssertEqual(states, [.outbound, round < 3 ? .outbound : .rejected], "round \(round)")
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let failures = await MainActor.run { recorder.failures.map(\.hash) }
+        XCTAssertEqual(failures, [bad])
+    }
+
+    /// Alone on its link, there is no doubt which one was refused.
+    func testASharedRefusalCountsOnceTheMessageIsAlone() async throws {
+        let router = try await makeRouter()
+        let links = (1...2).map { Data(repeating: $0, count: 16) }
+        let kept = try await upload("kept", over: links[0], on: router)
+        let bad = try await upload("bad", over: links[0], on: router)
+        await router.handlePropagationAccepted(messageHash: kept)
+        await router.handlePropagationAccepted(messageHash: bad)
+        await router.mailboxClosedLink(links[0])
+
+        await router.testUpload(bad, over: links[1])
+        await router.handlePropagationAccepted(messageHash: bad)
+        await router.mailboxClosedLink(links[1])
+        let states = try await [kept, bad].storedStates(on: router)
+        XCTAssertEqual(states, [.outbound, .rejected])
+    }
+
+    /// A stock mailbox sends no word about a large message it refuses.
+    func testAMailboxThatHangsUpAfterAcknowledgingRefused() async throws {
+        let router = try await makeRouter()
+        let links = (1...3).map { Data(repeating: $0, count: 16) }
+        let hash = try await upload("large", over: links[0], on: router)
+        let elsewhere = try await upload("elsewhere", over: links[2], on: router)
+        await router.handlePropagationAccepted(messageHash: elsewhere)
+
+        await router.handlePropagationAccepted(messageHash: hash)
+        await router.mailboxClosedLink(links[0])
+        var states = try await [hash, elsewhere].storedStates(on: router)
+        XCTAssertEqual(states, [.outbound, .sent])
+
+        // Heard in the other order, and for the second time.
+        await router.testUpload(hash, over: links[1])
+        await router.mailboxClosedLink(links[1])
+        await router.handlePropagationAccepted(messageHash: hash)
+        states = try await [hash, elsewhere].storedStates(on: router)
+        XCTAssertEqual(states, [.rejected, .sent])
+    }
+
+    func testARefusalIsOnlyAboutItsOwnLink() async throws {
+        let router = try await makeRouter()
+        let here = Data(repeating: 1, count: 16), there = Data(repeating: 2, count: 16)
+        let taken = try await upload("taken", over: there, on: router)
+        let waiting = try await upload("waiting", over: there, on: router)
+        let refused = try await upload("refused", over: here, on: router)
+        await router.handlePropagationAccepted(messageHash: taken)
+        await router.testMarkStampRefusedOnce(refused)
+
+        await router.handlePropagationSignalingPacket(refusal(), link: here)
+
+        let states = try await [taken, waiting, refused].storedStates(on: router)
+        XCTAssertEqual(states, [.sent, .outbound, .rejected])
+        let inFlight = await router.pendingPropagationSends
+        XCTAssertEqual(inFlight, [waiting])
+    }
+
     /// Resource-path scenario: the message has already been removed
     /// from `pendingOutbound` (resource path completes the
     /// `indicesToRemove` cleanup before RESOURCE_PRF or
@@ -1176,6 +1370,7 @@ final class LXMRouterProofCallbackTests: XCTestCase {
         // propagation link's packet callback.
         await router.testAppendPendingPropagationSends(msg.hash)
 
+        await router.testMarkStampRefusedOnce(msg.hash)      // the first refusal is retried
         let recorder = await MainActor.run { FailureRecorder() }
         await router.setDelegate(recorder)
 
@@ -1242,6 +1437,7 @@ final class LXMRouterProofCallbackTests: XCTestCase {
         await router.testAppendPendingOutbound(msgA)
         await router.testAppendPendingOutbound(msgB)
 
+        await router.testMarkStampRefusedOnce(msgA.hash)      // the first refusal is retried
         let recorder = await MainActor.run { FailureRecorder() }
         await router.setDelegate(recorder)
 
@@ -1333,6 +1529,21 @@ final class LXMRouterProofCallbackTests: XCTestCase {
 extension LXMRouter {
     fileprivate func setPendingResourceDelivery(resourceHash: Data, messageHash: Data) {
         pendingResourceDeliveries[resourceHash] = messageHash
+    }
+
+    /// What `sendPropagated` notes as an upload starts, once the queue has let
+    /// go of a large message.
+    fileprivate func testUpload(_ hash: Data, over link: Data) {
+        pendingOutbound.removeAll { $0.hash == hash }
+        acceptedUploads.removeAll { $0.hash == hash }
+        uploadLinks[hash] = link
+        pendingPropagationSends.append(hash)
+    }
+
+    fileprivate func testMarkStampRefusedOnce(_ hash: Data) { refusedStamps.insert(hash) }
+
+    fileprivate func testKeepMailboxCopy(of hash: Data) {
+        mailboxCopies.append((hash: hash, cost: 0, nonExpanded: false, data: Data(count: 64)))
     }
 
     fileprivate func markPendingPropagationResource(resourceHash: Data) {
@@ -1482,4 +1693,12 @@ private actor ThrowingInterface: NetworkInterface {
         throw InterfaceSendDeliberatelyFails()
     }
     func setDelegate(_ delegate: any InterfaceDelegate) async {}
+}
+
+extension [Data] {
+    fileprivate func storedStates(on router: LXMRouter) async throws -> [LXMessageState?] {
+        var states: [LXMessageState?] = []
+        for hash in self { states.append(try await router.testGetMessage(id: hash)?.state) }
+        return states
+    }
 }

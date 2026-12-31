@@ -75,7 +75,7 @@ enum SharedManagers {
         let newCentral = CBCentralManager(
             delegate: delegate,
             queue: queue,
-            options: [CBCentralManagerOptionRestoreIdentifierKey: restoreIdentifier]
+            options: BluetoothRestoration.options(identifier: restoreIdentifier)
         )
         let newPeripheral = CBPeripheralManager(delegate: delegate, queue: queue)
         central = newCentral
@@ -95,7 +95,7 @@ enum SharedManagers {
         let newCentral = CBCentralManager(
             delegate: delegate,
             queue: queue,
-            options: [CBCentralManagerOptionRestoreIdentifierKey: restoreIdentifier]
+            options: BluetoothRestoration.options(identifier: restoreIdentifier)
         )
         central = newCentral
         return (newCentral, false)

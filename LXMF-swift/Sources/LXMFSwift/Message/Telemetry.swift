@@ -36,7 +36,7 @@ extension LXMessage {
 
 /// Sideband telemetry sensor ID constants.
 ///
-/// From Sideband's `Sensor.SID_*` (`sbapp/sideband/sense.py`). Skywave fixed
+/// From Sideband's `Sensor.SID_*` (`sbapp/sideband/sense.py`). Hail fixed
 /// this table on 26 Oct 2026: it was right for 0x01-0x04 and wrong from 0x05
 /// (it had temperature at 0x05, where Sideband has the physical link), which
 /// was harmless while nothing read those cases. Pinned by

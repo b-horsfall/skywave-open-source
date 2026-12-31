@@ -64,7 +64,7 @@ final class LXMFOutboundResourceHandler: ResourceCallbacks, @unchecked Sendable 
             await router.handleOutboundResourceFailed(
                 resourceHash: resourceHash, resourceState: state,
                 link: await resource.link,
-                unanswered: await resource.offerWentUnanswered
+                unanswered: await resource.offerWentUnanswered, neverOffered: await resource.neverOffered
             )
         }
     }
@@ -136,7 +136,7 @@ extension LXMRouter {
     /// Encrypt a packed message to its recipient, as one packet, with the proof
     /// that would show they have it.
     ///
-    /// Skywave patch: this and `sendAwaitingProof` are the body of
+    /// Hail patch: this and `sendAwaitingProof` are the body of
     /// `sendOpportunistic`, on their own so that `sendSignal` sends the same
     /// packet without the message bookkeeping.
     func opportunisticPacket(for message: LXMessage) async throws -> (Packet, ExpectedProof) {
@@ -325,7 +325,7 @@ extension LXMRouter {
         directSendLogger.info("getting/establishing link to \(destHashHex)")
         let link: Link
         do {
-            link = try await getOrEstablishLink(to: message.destinationHash, transport: transport)
+            link = try await getOrEstablishLink(for: message, transport: transport)
             // Deleted while the link was being set up: nothing has gone yet.
             if isCancelled(message.hash) { throw LXMFError.invalidStateTransition(from: .outbound, to: .cancelled) }
             let linkId = await link.linkId
@@ -567,13 +567,14 @@ extension LXMRouter {
     /// 6. Store link for reuse
     ///
     /// - Parameters:
-    ///   - destinationHash: Destination to link to
+    ///   - message: The message to go over it, to the destination to link to
     ///   - transport: Transport for link packet delivery
     /// - Returns: Active link to destination
     /// - Throws: LXMFError if link establishment fails
     ///
     /// Reference: RNS Link.py, Python LXMF LXMRouter direct delivery
-    private func getOrEstablishLink(to destinationHash: Data, transport: ReticulumTransport) async throws -> Link {
+    private func getOrEstablishLink(for message: LXMessage, transport: ReticulumTransport) async throws -> Link {
+        let destinationHash = message.destinationHash
         let destHex = destinationHash.prefix(8).map { String(format: "%02x", $0) }.joined()
 
         // An active link kept to fall back on while a better one is tried.
@@ -694,7 +695,10 @@ extension LXMRouter {
         // hop away in the same room does not need the budget of an eight-hop
         // path — nor should an eight-hop path be cut off at the budget of a peer
         // in the same room.
-        let establishmentBudget = LXMFConstants.linkEstablishmentTimeout(hops: hopsToRecipient)
+        // Less with a mailbox to fall back on: 16 hops is a wait of 102 s.
+        let establishmentBudget = await dialTime(
+            for: message, hops: hopsToRecipient,
+            budget: LXMFConstants.linkEstablishmentTimeout(hops: hopsToRecipient))
         // Published so the pump diagnostic can report the budget actually being
         // waited on. It used to assert a flat 30 s from memory, which stopped
         // being true when the budget became per-hop, and a field log that
@@ -906,6 +910,8 @@ extension LXMRouter {
         guard !isShutdown else { return }
         guard let waiting = awaitingLinkProof[messageHash], waiting.token == token else { return }
         awaitingLinkProof.removeValue(forKey: messageHash)
+        returningToQueue[messageHash] = waiting.message
+        defer { returningToQueue.removeValue(forKey: messageHash) }
 
         // Python's receipt is culled on timeout, so a proof arriving after this
         // point is ignored rather than raced against the resend.
@@ -953,12 +959,47 @@ extension LXMRouter {
                                          floor: Self.PATH_REQUEST_WAIT)
         retry.nextDeliveryAttempt = Date().addingTimeInterval(plan.wait)
         retry.maxDeliveryAttempts = plan.limit
+        if let link = waiting.link, !heardSince, let sentAt = waiting.sentAt {
+            await leaveDeadLink(link, sentAt: sentAt, retry: &retry)
+        }
+        // Cancelled during the waits above, or during the write below.
+        guard !isCancelled(messageHash) else { return }
         try? await database.updateMessageState(id: messageHash, state: .outbound)
+        guard !isCancelled(messageHash) else { return }
         notifyUpdate(retry)
         if !pendingOutbound.contains(where: { $0.hash == messageHash }) {
             pendingOutbound.append(retry)
         }
         kickOutbound()
+    }
+
+    /// Someone who closed Hail leaves a link here that takes a message and says
+    /// nothing. With a mailbox in reach that counts as an unanswered dial: the
+    /// route goes, another is asked for, and the message waits seconds for it.
+    private func leaveDeadLink(_ link: Link, sentAt: Date, retry: inout LXMessage) async {
+        guard let transport, let dead = await link.attachedInterfaceId,
+              await directTimeLeft(for: retry) != nil else { return }
+        let peer = retry.destinationHash
+        directUntil[retry.hash]? -= Date().timeIntervalSince(sentAt)
+        let route = await pathTable?.lookup(destinationHash: peer)
+        if let route, route.interfaceId != dead {
+            // Another way is known already.
+            retry.nextDeliveryAttempt = Date()
+            return
+        }
+        let emitted = route?.latestEmissionTimestamp ?? 0
+        let other = await transport.linkNeverAnswered(to: peer, over: dead, emitted: emitted)
+        var unanswered = unansweredRoutes[peer] ?? UnansweredRoutes()
+        unanswered.tried.insert(dead)
+        unanswered.emitted = max(unanswered.emitted, emitted)
+        unanswered.nothingElseUp = !other
+        unansweredRoutes[peer] = unanswered
+        if staleRouteWaits[peer] == nil { staleRouteWaits[peer] = Self.PATH_REQUEST_WAIT }
+        requestPath(peer)
+        let until = Date().addingTimeInterval(await routeWait(within: directTimeLeft(for: retry)) ?? 0)
+        linkBackoff[peer] = until
+        retry.nextDeliveryAttempt = until
+        retry.awaitingPath = true
     }
 
     // MARK: - Proof-callback registration helper
@@ -1018,18 +1059,34 @@ extension LXMRouter {
     /// A file sent while Hail was in the background goes over Bluetooth, at a few
     /// kilobytes a second. Without this it stayed there for an hour with both
     /// phones open again. It has to start over, since a link can't change
-    /// interface, so only a transfer with over 20 s left moves, and only once.
+    /// interface, so it moves only once, and only when `isWorthMoving`.
     private func moveToFasterRoute(_ messageHash: Data, on link: Link, sent: Int, of total: Int, since started: Date) async -> Bool {
         let elapsed = Date().timeIntervalSince(started)
-        guard elapsed > 5, sent < total,
-              sent == 0 || elapsed / Double(sent) * Double(total - sent) > 20,
-              movedTransfers[messageHash] == nil, let transport,
-              await transport.hasFasterRoute(to: await link.destinationHash, than: link) else { return false }
+        guard elapsed > 5, sent < total, movedTransfers[messageHash] == nil, let transport else { return false }
+        let peer = await link.destinationHash
+        guard await transport.hasFasterRoute(to: peer, than: link) else { return false }
+        let newMtu = await transport.nextHopInterfaceHwMtu(for: peer) ?? 0
+        guard Self.isWorthMoving(elapsed: elapsed, sent: sent, of: total,
+                                 toLargerParts: newMtu > (await link.mtu)) else { return false }
         movedTransfers[messageHash] = true
         routerLogger.info("Moving a transfer to a faster connection")
         // Its resource fails with it, and the message goes back in the queue.
         await link.close()
         return true
+    }
+
+    /// Whether a transfer finishes sooner by starting again on a better connection.
+    ///
+    /// With over 20 s left, yes. A photo has less than that left on Bluetooth,
+    /// and Nearby Wi-Fi sends it whole in a second or two, so 5 s is enough when
+    /// the other connection takes larger parts and at least half is still to go.
+    /// Without the first condition a send over the internet, which ranks below
+    /// Bluetooth and is faster, would move to it. Without the second a large
+    /// file would start over near its end.
+    static func isWorthMoving(elapsed: TimeInterval, sent: Int, of total: Int, toLargerParts: Bool) -> Bool {
+        guard sent > 0 else { return true }
+        let left = elapsed / Double(sent) * Double(total - sent)
+        return left > 20 || (toLargerParts && left > 5 && sent * 2 <= total)
     }
 
     /// Poll an outbound resource and report how far it has got.
@@ -1082,7 +1139,7 @@ extension LXMRouter {
             var lastReported = -1
             var lastPolled = -1
             var quietPolls = 0
-            let started = Date()
+            var started = Date()
             while !Task.isCancelled {
                 // The chain first, the head second.
                 //
@@ -1124,7 +1181,9 @@ extension LXMRouter {
                 // until the final segment is proven, so its state is still the
                 // right thing to end on.
                 let state = await resource.state
-                guard state == .transferring || state == .advertised || state == .awaitingProof else { return }
+                // Another transfer has the link. Its time starts with its turn.
+                if state == .queued { started = Date() }
+                guard state == .queued || state == .transferring || state == .advertised || state == .awaitingProof else { return }
 
                 if state == .transferring, await self?.moveToFasterRoute(
                     messageHash, on: link, sent: sent, of: total, since: started) == true { return }

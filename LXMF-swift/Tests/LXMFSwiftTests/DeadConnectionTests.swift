@@ -36,19 +36,21 @@ final class DeadConnectionTests: XCTestCase {
         private var cut = false
         private var far: ReticulumTransport?
         private var silent = false
+        private var delay = 0.0
         private(set) var tried = 0
         private(set) var carried: [PacketType] = []
 
-        init(id: String) {
+        init(id: String, bitrate: Int = 0) {
             self.id = id
             config = InterfaceConfig(id: id, name: id, type: .tcp, enabled: true, mode: .full,
-                                     host: "127.0.0.1", port: 0)
+                                     host: "127.0.0.1", port: 0, bitrate: bitrate)
         }
         func plug(into transport: ReticulumTransport?) { far = transport }
         func setCut(_ value: Bool) { cut = value }
         /// Takes every packet and delivers none, as a Multipeer peer that went
         /// to sleep does.
         func setSilent(_ value: Bool) { silent = value }
+        func setDelay(_ seconds: Double) { delay = seconds }
         func connect() async throws {}
         func disconnect() async {}
         func setDelegate(_ delegate: any InterfaceDelegate) async {}
@@ -58,8 +60,11 @@ final class DeadConnectionTests: XCTestCase {
             let packet = try Packet(from: data)
             carried.append(packet.header.packetType)
             guard let far, !silent else { return }
-            let id = self.id
-            Task { await far.receive(packet: packet, from: id) }
+            let id = self.id, delay = self.delay
+            Task {
+                if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1e9)) }
+                await far.receive(packet: packet, from: id)
+            }
         }
     }
 
@@ -106,9 +111,10 @@ final class DeadConnectionTests: XCTestCase {
         return pair
     }
 
-    private func queue(_ method: LXDeliveryMethod, to address: Data, on pair: Pair, _ body: String = "hi") async throws -> Data {
+    private func queue(_ method: LXDeliveryMethod, to address: Data, on pair: Pair, _ body: String = "hi",
+                       fields: [UInt8: Any]? = nil) async throws -> Data {
         var message = LXMessage(destinationHash: address, sourceIdentity: Identity(), content: Data(body.utf8),
-                                title: Data(), fields: nil, desiredMethod: method)
+                                title: Data(), fields: fields, desiredMethod: method)
         try await pair.router.handleOutbound(&message)
         return message.hash
     }
@@ -185,6 +191,32 @@ final class DeadConnectionTests: XCTestCase {
             return await !pair.router.pendingOutbound.contains { $0.hash == hash }
         }
         XCTAssertTrue(sent)
+    }
+
+    /// The link was open and the send on it failed. The text was stored as being
+    /// sent, so if Hail was closed then, a relaunch never tried it again.
+    func testATryThatFailedOnAnOpenLinkIsStoredAsWaiting() async throws {
+        let pair = try await makePair(internet: false)
+        await pair.remember(over: "nearby")
+        _ = try await queue(.direct, to: pair.peer.hash, on: pair)
+        let opened = await eventually {
+            await pair.router.processOutbound()
+            let left = await pair.router.pendingOutbound.isEmpty
+            return await pair.router.deliveryLinks[pair.peer.hash]?.state == .active && left
+        }
+        XCTAssertTrue(opened)
+        await pair.nearby.setCut(true)
+        let hash = try await queue(.direct, to: pair.peer.hash, on: pair, "again")
+        let tried = await eventually {
+            await pair.router.pendingOutbound.first { $0.hash == hash }?.nextDeliveryAttempt != nil
+        }
+        XCTAssertTrue(tried)
+        await pair.router.persistPendingState()
+        let state = await pair.router.pendingOutbound.first { $0.hash == hash }?.state
+        XCTAssertEqual(state, .outbound)
+        // What a relaunch puts in its queue.
+        let waiting = try await pair.router.database.loadPendingOutbound().map(\.hash)
+        XCTAssertTrue(waiting.contains(hash))
     }
 
     /// With the internet up but no way to the peer there, the peer coming back
@@ -397,6 +429,25 @@ final class DeadConnectionTests: XCTestCase {
         XCTAssertEqual(dials, 1)
     }
 
+    /// The next position of a location share waits where the text beside it
+    /// goes to the mailbox: mail there wakes the other phone with an alert.
+    func testThePositionOfAShareNeverGoesToTheMailbox() async throws {
+        let pair = try await makePair()
+        await pair.router.setOutboundPropagationNode(Data(repeating: 0xAB, count: 16))
+        await pair.router.setPropagationFallback(true)
+        let position = try await queue(.direct, to: pair.peer.hash, on: pair, "Location: 1.00000, 2.00000",
+                                       fields: [LXMFConstants.FIELD_CUSTOM_TYPE: LXMessage.positionUpdateType])
+        let text = try await queue(.direct, to: pair.peer.hash, on: pair)
+        let handed = await pair.router.handToPropagation(of: text)
+        XCTAssertTrue(handed)
+        for afterFailure in [false, true] {
+            let went = await pair.router.handToPropagation(of: position, afterFailure: afterFailure)
+            XCTAssertFalse(went)
+        }
+        let waiting = await pair.router.pendingOutbound.first { $0.hash == position }
+        XCTAssertEqual(waiting?.method, .direct)
+    }
+
     /// The server answers first, with a route that is dead too. The peer's own
     /// answer, over Bluetooth, comes in while that one is being dialled.
     private func aServerAnswersFirst(bluetoothWorks: Bool) async throws -> (LXDeliveryMethod?, bluetooth: Int, internet: Int) {
@@ -557,5 +608,165 @@ final class DeadConnectionTests: XCTestCase {
         })
         XCTAssertEqual(method, .propagated)
         XCTAssertEqual(dials, 2)
+    }
+
+    // MARK: With the mailbox in reach
+
+    /// A pair whose mailbox has a route over the internet cable.
+    private func makePairWithMailbox(reachable: Bool = true) async throws -> Pair {
+        let pair = try await makePair()
+        let mailbox = Destination(identity: Identity(), appName: "lxmf", aspects: ["propagation"])
+        await pair.router.setOutboundPropagationNode(mailbox.hash)
+        await pair.router.setPropagationFallback(true)
+        if reachable { await pair.remember(over: "internet", mailbox) }
+        return pair
+    }
+
+    /// Runs the queue until the message has left direct or is the mailbox's.
+    private func settle(_ hash: Data, on pair: Pair, within limit: Double = 40) async -> (method: LXDeliveryMethod?, took: TimeInterval) {
+        let since = Date()
+        var method: LXDeliveryMethod? = .direct
+        let settled = await eventually(limit) {
+            await pair.router.processOutbound()
+            let waiting = await pair.router.pendingOutbound.first(where: { $0.hash == hash })
+            if waiting?.method == .propagated { method = .propagated; return true }
+            guard waiting == nil else { return false }
+            // Out of the queue is not there yet: it waits for its proof, or is
+            // on its way back.
+            guard await !pair.router.inFlightHashes.contains(hash) else { return false }
+            return await !pair.router.pendingOutbound.contains { $0.hash == hash }
+        }
+        XCTAssertTrue(settled)
+        return (method, Date().timeIntervalSince(since))
+    }
+
+    private func linkRequests(_ cable: Cable) async -> Int { await cable.carried.filter { $0 == .linkRequest }.count }
+
+    /// Someone has just closed Hail (Day to Night, 25 Dec 2026). Their Nearby
+    /// link takes packets and says nothing, and the server answers with a route
+    /// of 16 hops that is dead too. That was 116 s.
+    func testAPersonWhoClosedHailIsTheMailboxesWithinFifteenSeconds() async throws {
+        let pair = try await makePairWithMailbox()
+        await pair.nearby.setSilent(true)
+        await pair.internet.setSilent(true)
+        await pair.remember(over: "nearby", emitted: 2)
+        let hash = try await queue(.direct, to: pair.peer.hash, on: pair)
+        let server = Task {
+            while await pair.route() != nil { try? await Task.sleep(nanoseconds: 50_000_000) }
+            await pair.remember(over: "internet", hops: 16, emitted: 1)
+        }
+        let (method, took) = await settle(hash, on: pair)
+        await server.value
+        XCTAssertEqual(method, .propagated)
+        XCTAssertLessThan(took, 13)
+        let dials = await (linkRequests(pair.nearby), linkRequests(pair.internet))
+        XCTAssertEqual(dials.0, 1)
+        XCTAssertEqual(dials.1, 1)
+    }
+
+    /// The same with no other route offered: that was 35 s. A connection that
+    /// comes up during the wait does not start it over.
+    func testWithNoOtherRouteTheMailboxGetsItInTenSeconds() async throws {
+        let pair = try await makePairWithMailbox()
+        await pair.nearby.setSilent(true)
+        await pair.internet.setSilent(true)
+        await pair.remember(over: "nearby")
+        let hash = try await queue(.direct, to: pair.peer.hash, on: pair)
+        let bluetooth = Task {
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            await pair.router.connectionCameUp()
+        }
+        let (method, took) = await settle(hash, on: pair)
+        await bluetooth.value
+        XCTAssertEqual(method, .propagated)
+        XCTAssertLessThan(took, 13)
+    }
+
+    /// The link was open already, from the message before.
+    func testAnOpenLinkToAPersonWhoClosedHailIsTheMailboxInTenSeconds() async throws {
+        let pair = try await makePairWithMailbox()
+        await pair.remember(over: "nearby")
+        let first = try await queue(.direct, to: pair.peer.hash, on: pair)
+        let opened = await eventually {
+            await pair.router.processOutbound()
+            return await pair.router.deliveryLinks[pair.peer.hash]?.state == .active
+        }
+        XCTAssertTrue(opened)
+        await pair.router.cancelPending(first)
+        await pair.nearby.setSilent(true)
+        await pair.internet.setSilent(true)
+        let hash = try await queue(.direct, to: pair.peer.hash, on: pair, "again")
+        let (method, took) = await settle(hash, on: pair)
+        XCTAssertEqual(method, .propagated)
+        XCTAssertLessThan(took, 13)
+    }
+
+    /// They only lost Nearby: the internet is found first, and it goes direct.
+    func testAPersonStillReachableOverTheInternetGetsItDirect() async throws {
+        let pair = try await makePairWithMailbox()
+        await pair.nearby.setSilent(true)
+        await pair.remember(over: "nearby")
+        let hash = try await queue(.direct, to: pair.peer.hash, on: pair)
+        let sent = await eventually(15) {
+            await pair.router.processOutbound()
+            return await pair.router.pendingOutbound.first(where: { $0.hash == hash }) == nil
+        }
+        XCTAssertTrue(sent, "It left direct")
+        let dials = await linkRequests(pair.internet)
+        XCTAssertEqual(dials, 1)
+    }
+
+    /// Far away and slow, but there: seven seconds is still direct.
+    func testSomeoneFarAwayHasTheWholeTimeToAnswer() async throws {
+        let pair = try await makePairWithMailbox()
+        await pair.internet.setDelay(7)
+        await pair.remember(over: "internet", hops: 5)
+        let hash = try await queue(.direct, to: pair.peer.hash, on: pair)
+        let sent = await eventually(15) {
+            await pair.router.processOutbound()
+            return await pair.router.pendingOutbound.first(where: { $0.hash == hash }) == nil
+        }
+        XCTAssertTrue(sent, "It left direct")
+    }
+
+    /// With the mailbox out of reach, or over a radio, a dial takes its time.
+    func testTheTimeIsShortOnlyWithTheMailboxInReachAndNoRadio() async throws {
+        func time(_ pair: Pair, hops: Int) async throws -> TimeInterval {
+            var message = LXMessage(destinationHash: pair.peer.hash, sourceIdentity: Identity(), content: Data("hi".utf8),
+                                    title: Data(), fields: nil, desiredMethod: .direct)
+            _ = try message.pack()
+            return await pair.router.dialTime(for: message, hops: hops, budget: 102)
+        }
+        let inReach = try await makePairWithMailbox()
+        await inReach.remember(over: "nearby")
+        let near = try await time(inReach, hops: 1), far = try await time(inReach, hops: 16)
+        XCTAssertEqual(near, LXMRouter.QUICK_DIAL, accuracy: 0.5)
+        XCTAssertEqual(far, LXMRouter.DIRECT_TIME, accuracy: 0.5)
+
+        let outOfReach = try await makePairWithMailbox(reachable: false)
+        await outOfReach.remember(over: "nearby")
+        let full = try await time(outOfReach, hops: 1)
+        XCTAssertEqual(full, 102)
+
+        let withRadio = try await makePairWithMailbox()
+        try await withRadio.mine.addInterface(Cable(id: "radio", bitrate: 3_125))
+        await withRadio.remember(over: "radio")
+        let overRadio = try await time(withRadio, hops: 1)
+        XCTAssertEqual(overRadio, 102)
+    }
+
+    /// A radio that is connected beside a server makes the search longer, by
+    /// what its answer takes, and still leaves the mailbox within 15 seconds.
+    func testAConnectedRadioAddsOnlyWhatItsAnswerTakes() async throws {
+        for (bitrate, extra) in [(1_070, 3.7), (3_125, 1.3), (100_000, 0)] {
+            let pair = try await makePairWithMailbox()
+            try await pair.mine.addInterface(Cable(id: "radio", bitrate: bitrate))
+            await pair.remember(over: "nearby")
+            var message = LXMessage(destinationHash: pair.peer.hash, sourceIdentity: Identity(), content: Data("hi".utf8),
+                                    title: Data(), fields: nil, desiredMethod: .direct)
+            _ = try message.pack()
+            let found = await pair.router.directTimeLeft(for: message)
+            XCTAssertEqual(try XCTUnwrap(found), LXMRouter.DIRECT_TIME + extra, accuracy: 0.2, "\(bitrate) bit/s")
+        }
     }
 }

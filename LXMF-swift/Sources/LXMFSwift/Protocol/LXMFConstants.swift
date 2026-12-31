@@ -41,6 +41,13 @@ public enum LXMFConstants {
     /// Python: FIELD_CUSTOM_TYPE = 0xFB (LXMF.py)
     public static let FIELD_CUSTOM_TYPE: UInt8 = 0xFB
 
+    /// The writer's 64 public-key bytes, on a message to somebody who has not
+    /// answered yet. Hail extension; other clients skip a field they don't
+    /// know. Without it, whoever gets a first message through the mailbox can
+    /// neither check who signed it nor encrypt an answer until the writer
+    /// announces, and the writer may have closed the app.
+    public static let FIELD_SENDER_KEYS: UInt8 = 0xA1
+
     /// Ticket hash length in bytes (for propagation nodes)
     /// Python: TICKET_LENGTH = RNS.Identity.TRUNCATED_HASHLENGTH//8 = 16
     public static let TICKET_LENGTH = 16

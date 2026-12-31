@@ -594,7 +594,7 @@ Python's LXMF has no conversation table — summaries are an application concern
 there — so this is a divergence from the *port's* own behaviour rather than from
 the reference, recorded here because it lives in the vendored tree.
 
-Skywave's groups are an app-level fan-out: one ordinary LXMF message per member,
+Hail's groups are an app-level fan-out: one ordinary LXMF message per member,
 tagged with `FIELD_GROUP` (0x0B, reserved at `LXMF/LXMF.py:18` and implemented by
 no Python client). The router persists every message it sends or accepts, which
 is what lets a queued leg survive a relaunch, and `saveMessage` updated the
@@ -612,9 +612,9 @@ group leg had already overwritten, from the newest message that belongs there.
 
 `FIELD_GROUP` was added to `LXMessage`'s field constants for this. Nothing else
 about storage changed: the legs are still saved in full, and reading them back
-out of one-to-one history is the app's job (`SkywaveKit/.../GroupCopies.swift`).
+out of one-to-one history is the app's job (`HailKit/.../GroupCopies.swift`).
 
-Covered by `GroupThreadIsolationTests` in `SkywaveKit/Tests/`, proven to bite by
+Covered by `GroupThreadIsolationTests` in `HailKit/Tests/`, proven to bite by
 disabling the branch and, separately, the migration.
 
 **Second deviation, from review:** Python tears the link down on a lost
@@ -682,6 +682,11 @@ Three more changes to `generateStampParallel`, none of which alter a stamp:
 `LXMRouter.unpaidStampCost(for:)` is new: the announced cost unless a ticket
 from that peer stands in for it. The app uses it to skip command replies that
 would have to be paid for.
+
+The app's own two uses since: a position of a location share is not sent to
+somebody asking for more than 20 (`NodeService.highestCostPaidAutomatically`),
+because a share pays again for every position, and a group message goes to the
+members who ask for the most work last (`GroupService.cheapestFirst`).
 
 ## The msgpack decoder refuses deep nesting and counts with no bytes behind them
 
@@ -824,7 +829,7 @@ longer works is therefore still tried and can fail. `MAX_OUTBOUND_AGE` (24
 hours, itself a deviation) is checked before either wait, so a message that
 has waited a day fails as it did. Nothing on the wire changes.
 
-**Reason:** the app tells the person "Skywave sends it when a route opens",
+**Reason:** the app tells the person "Hail sends it when a route opens",
 and the Python behaviour made that false: a message written with no route
 turned to "Not Delivered" in about nine minutes. Two earlier attempts to keep
 the promise outside the router (holding the message in the app and re-creating
@@ -857,7 +862,7 @@ request in `getOrEstablishLink` are unchanged.
 answers path requests for a peer that has gone, produced a cycle of path, dial
 and timeout, each counted. The message failed "Not Delivered" in about nine
 minutes for a peer that was only switched off, which the app's own sentence
-("Skywave sends it when a route opens") contradicts. A dial that never
+("Hail sends it when a route opens") contradicts. A dial that never
 connected tells us about the route; only an attempt that reached the peer
 counts. `MAX_OUTBOUND_AGE` still ends the wait at 24 hours.
 
@@ -944,6 +949,34 @@ packet and mailbox send, on lines that start `[ROUTE]`. Nothing on the wire
 changes.
 
 Tests: `DeadConnectionTests`, `FasterRouteTests`.
+
+## With the mailbox in reach, a message looks for a direct way for ten seconds
+
+Python waits out every dial and every path request, however long, before
+`try_propagation_on_fail` turns to the node. A text to someone who had just
+closed the app took 116 s (two iPhones, 25 Dec 2026): 12 s on their dead Nearby
+link, then 102 s on a dead route of 16 hops the server still had. Another took
+35 s: the same 12 s and two pauses of 15.
+
+Now a direct message that may use the mailbox has `DIRECT_TIME` (10 s) from its
+first try. A dial gets at most `QUICK_DIAL` (5 s) of it, or all of it when it is
+the first and to someone more than two hops away. A wait for another route is
+`NEWER_ROUTE_WAIT`. A connection that comes up is still a new chance, but does
+not start the time over. A message on an open link that nothing is heard on
+counts as an unanswered dial: its route goes, and it no longer waits 15 s before
+the next try.
+
+None of this applies when the mailbox has no route over a connection that is
+up, when the message is too big for it, or when the recipient's keys are not
+known. A dial whose first hop is a radio (50 kbit/s or less) keeps its full
+time, and with a radio connected the waits grow by a round trip on it, up to the
+old 15 s. A radio further along the route can't be seen from here: someone who
+needs more than five seconds beside the server, or ten further away, now gets
+the message from the mailbox.
+
+The message keeps its hash, so a copy that did arrive and the one from the
+mailbox show once. Covered by `DeadConnectionTests`; the first case takes 114 s
+without this.
 
 ## An opportunistic message is encrypted to a remembered key and broadcast with no path
 
@@ -1187,6 +1220,10 @@ there, if the router's rule allows it. A refusal still ends the message at once,
 and a transfer that started and then failed still counts. Propagation uploads
 are unchanged.
 
+A transfer still waiting its turn when the link closes
+(`Resource.neverOffered`, reticulum-swift) is not an attempt either, on a direct
+link or to a mailbox. Test: `testATransferThatWasNeverOfferedDoesNotCount`.
+
 **Why:** Hail stays quiet about a direct message it has no room for yet, such as
 one over 50 MB with the app in the background, because a refusal is final. The
 sender spent its eight tries on that silence in about 3.5 minutes. Nothing new
@@ -1216,6 +1253,11 @@ does not wait.
 (#387). Each hand-over also starts the attempts over, so only the age limit
 ended it. Nothing on the wire changes. Not yet in `lxmf-swift-inode.patch`.
 
+A message held for the mailbox's path reports `WAITING_FOR_ROUTE` at first, and
+`WAITING_FOR_MAILBOX` once the mailbox has gone `PATH_REQUEST_WAIT` (15 s)
+without answering. A path to it, a new connection or a new mailbox starts that
+over.
+
 Tests: `MailboxBounceTests`.
 
 ## A reaction is not an unread message
@@ -1230,3 +1272,131 @@ changing its conversation's time, preview or unread count, as a group leg is.
 Nothing on the wire changes.
 
 Tests: `LXMFDatabaseTests.testAReactionIsNotUnreadAndDoesNotMoveTheChat`.
+
+## A message sent again gets a new day to go out
+
+`resend(_:method:)` keeps a message's timestamp, which is part of what was
+signed, and the queue gives up on anything written more than `maxOutboundAge`
+ago. Try Again and Leave in Mailbox therefore failed a text older than a day at
+once, untried. The age now counts from when it was last sent again. Kept in
+memory only: after a restart such a message reads Not Delivered. Nothing on the
+wire changes. Not yet in `lxmf-swift-inode.patch`.
+
+Test: `WaitingWithoutAttemptsTests.testAnOldMessageSentAgainIsTriedAndNotFailedForItsAge`.
+
+## A try that failed is stored as waiting, not as being sent
+
+`send` sets `SENDING` before it hands the message over. Python keeps its queue
+in memory; here the row is what survives a relaunch, and the queue loads only
+`OUTBOUND`. A send that threw on an open link left the row at `SENDING`: closed
+then, the message was never tried again and never failed.
+
+**Swift change:** a message still in the queue after a try is `OUTBOUND`, and is
+never saved as `SENDING`. When the router starts, `reopenInterruptedSends` puts
+rows left by earlier versions back in the queue, or marks them failed when they
+are older than `MAX_OUTBOUND_AGE`.
+
+Tests: `DeadConnectionTests.testATryThatFailedOnAnOpenLinkIsStoredAsWaiting`,
+`DependableDeliveryTests.testMessagesAlreadyStrandedAreSentOrFailed`.
+
+## A mailbox's stamp cost has to be known, and one refusal is retried
+
+`outboundPropagationNode` can be set before the node's announce was ever heard.
+Python refuses to send then (`get_outbound_propagation_cost` returns nil and the
+attempt is counted). Here the cost read 0: the node refused a one-packet message,
+and a larger one was lost, because the node proves the resource before it checks
+the stamp.
+
+**Swift change:** `setPropagationStampCost(nil)` says the cost isn't known.
+Messages for the node wait, and asking for its path brings the announce that
+carries it. The first `ERROR_INVALID_STAMP` for a message drops its stamped copy,
+asks for the node's announce and leaves the message to its next try. The second
+fails it, as before.
+
+For a large message the refusal comes after the node's proof, when Python has
+already marked it sent, and a stock node sends no signal for it: it only closes the
+link, which it otherwise leaves open (`propagation_resource_concluded`). Here the
+router remembers such messages for 30 seconds (`acceptedUploads`). A signal, or the
+node closing the same link, puts them back in the queue, or fails the one refused
+for the second time. Any other message proved over that link goes again as well: a
+second copy is dropped by whoever collects it, a lost one is not noticed. A signal
+is matched to uploads over its own link only. With several there, nothing says which
+was refused: the refusal counts against each, and none fails for it, except the
+newest once that has happened to it twice before (`sharedRefusals`).
+
+Tests: `WaitingWithoutAttemptsTests.testAMailboxMessageWaitsUntilItsStampCostIsKnown`,
+`LXMRouterProofCallbackTests.testTheFirstRefusedStampIsMadeAgain`,
+`testAMessageRefusedAfterItWasAcknowledgedIsSentAgain`,
+`testARefusalHandledBeforeTheAcknowledgementStands`,
+`testEveryUncheckedMessageOnARefusedLinkIsSentAgain`,
+`testARefusalAmongSeveralIsNotPinnedOnTheOldest`,
+`testASharedRefusalCountsOnceTheMessageIsAlone`,
+`testAMailboxThatHangsUpAfterAcknowledgingRefused`, `testARefusalIsOnlyAboutItsOwnLink`.
+
+## A message waiting for a mailbox looks for its recipient too
+
+Python asks only for the propagation node's path. Here such a message goes
+direct once its recipient has a path, so with no path to the mailbox the router
+asks for the recipient's as well, under the same limit on repeated requests.
+
+Test: `WaitingWithoutAttemptsTests.testAMailboxMessageLooksForItsRecipientWhileTheMailboxCannotBeFound`.
+
+## A mailbox message can look for its recipient first
+
+`handleOutbound(_:lookingFor:)` queues and saves a message for the mailbox at
+once, asks for its recipient's path, and tries the mailbox only when the grace is
+over. A path in that time sends it direct. The app used to do that wait itself,
+before the message was saved. Python has no such wait.
+
+Test: `WaitingWithoutAttemptsTests.testAMailboxMessageLooksForItsRecipientFirst`.
+
+## The next position of a location share never goes to the mailbox
+
+A message `LXMessage.isPositionUpdate` is true for stays direct when no way to
+its recipient is found, whatever `tryPropagationOnFail` says. A server that wakes
+phones for new mail can't see that it is only a position. Not yet in
+`lxmf-swift-inode.patch`.
+
+Test: `DeadConnectionTests.testThePositionOfAShareNeverGoesToTheMailbox`.
+
+## A message the app never got is kept for it
+
+A received message is saved and confirmed to its sender, and handed to the
+delegate after that. Python does both in one thread; here the app can be killed
+in between, and then nobody was notified and nobody sent it again. The row says
+whether the app has had it (`awaiting_app`, migration v15). The delegate's owner
+calls `markHandedToApp(_:)`, and asks `messagesAwaitingApp()` on its next launch.
+An app that never calls either sees no change.
+
+Test: `MessageAwaitingAppTests`.
+
+## Every look in a mailbox says what it came to
+
+`setOnMailboxCheck(_:)` reports a `MailboxCheck` for each sync, quiet ones and
+failed ones included: listed, wanted, received, saved, unreadable, refused, not
+saved, left there. The delegate only ever got the number of new messages, which
+is 0 for four different reasons.
+
+Test: `MessageAwaitingAppTests`.
+
+## Opening the message store waits for a lock
+
+`LXMFDatabase` set `busy_timeout` after `journal_mode=WAL`, so the first statement
+of each connection failed at once with "database is locked" while another
+connection held the file, for one while it closed. GRDB's `busyMode` now sets it
+as the connection opens.
+
+Test: `MessageAwaitingAppTests.testOpeningWaitsForALock`.
+
+## A long write no longer costs an incoming message
+
+The app marks messages read through a connection of its own, and one write at a
+time is all SQLite allows. `markOutgoingRead` and `markIncomingRead` read through
+the whole conversation inside that write; the columns they ask about stand behind
+the picture data in each row, so a long thread took seconds, and a message that
+came in meanwhile was given up after 5. They now find their rows by id, or in a
+read first. A save that still finds the store locked is tried three times before
+the message is left unconfirmed.
+
+Tests: `SaveFailureTests.testAMessageIsSavedOnceALongWriteIsOver`,
+`SignalTests.testIdsWithAPrefixEndWhereTheNextPrefixStarts`.

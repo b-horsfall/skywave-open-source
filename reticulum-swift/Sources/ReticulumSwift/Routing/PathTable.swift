@@ -596,32 +596,47 @@ public actor PathTable {
 
     /// Encode random blobs array as JSON string for storage.
     private static func encodeRandomBlobs(_ blobs: [Data]) -> String {
-        let hexArray = blobs.map(\.hexString)
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: hexArray),
-              let jsonString = String(data: jsonData, encoding: .utf8) else {
-            return "[]"
-        }
-        return jsonString
+        "[" + blobs.map { "\"\($0.hexString)\"" }.joined(separator: ",") + "]"
     }
 
-    /// Decode random blobs array from JSON string.
-    private static func decodeRandomBlobs(_ json: String) -> [Data] {
-        guard let jsonData = json.data(using: .utf8),
-              let array = try? JSONSerialization.jsonObject(with: jsonData) as? [String] else {
-            return []
-        }
-        return array.compactMap { hex in
-            var data = Data()
-            var index = hex.startIndex
-            while index < hex.endIndex {
-                let nextIndex = hex.index(index, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
-                if let byte = UInt8(hex[index..<nextIndex], radix: 16) {
-                    data.append(byte)
+    /// Decode random blobs array from the JSON text `encodeRandomBlobs` writes.
+    ///
+    /// Read byte by byte, not by `JSONSerialization`: that makes an object for
+    /// each of up to 64 blobs, and Apple's keeps them all until the whole table
+    /// is loaded. A phone on the public network has over 20,000 rows.
+    static func decodeRandomBlobs(_ json: UnsafeBufferPointer<UInt8>) -> [Data] {
+        var blobs: [Data] = []
+        var bytes: [UInt8] = []
+        var high: UInt8?
+        var isInString = false
+        for character in json {
+            let digit: UInt8
+            switch character {
+            case UInt8(ascii: "\""):
+                if isInString {
+                    guard high == nil else { return [] }
+                    if !bytes.isEmpty { blobs.append(Data(bytes)) }
+                    bytes.removeAll(keepingCapacity: true)
                 }
-                index = nextIndex
+                isInString.toggle()
+                continue
+            case UInt8(ascii: "0")...UInt8(ascii: "9"): digit = character - UInt8(ascii: "0")
+            case UInt8(ascii: "a")...UInt8(ascii: "f"): digit = character - UInt8(ascii: "a") + 10
+            case UInt8(ascii: "A")...UInt8(ascii: "F"): digit = character - UInt8(ascii: "A") + 10
+            default:
+                // The brackets, commas and spaces around the strings.
+                guard !isInString else { return [] }
+                continue
             }
-            return data.isEmpty ? nil : data
+            guard isInString else { return [] }
+            if let first = high {
+                bytes.append(first << 4 | digit)
+                high = nil
+            } else {
+                high = digit
+            }
         }
+        return isInString ? [] : blobs
     }
 
     /// Load all paths from database into memory cache.
@@ -698,8 +713,9 @@ public actor PathTable {
 
             // random_blobs is JSON text
             guard let blobsTextPtr = sqlite3_column_text(stmt, 6) else { continue }
-            let blobsJson = String(cString: blobsTextPtr)
-            let randomBlobs = Self.decodeRandomBlobs(blobsJson)
+            let randomBlobs = Self.decodeRandomBlobs(UnsafeBufferPointer(
+                start: blobsTextPtr, count: Int(sqlite3_column_bytes(stmt, 6))
+            ))
 
             var ratchet: Data? = nil
             if let ratchetPtr = sqlite3_column_blob(stmt, 7) {
